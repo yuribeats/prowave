@@ -29,6 +29,9 @@ It is the public edition of a personal fork of [Pro Wave](https://github.com/fab
   installed by `bash tools/vocal/setup.sh` (about 800 MB); its voice you download yourself, and
   that voice's vocoder is licensed for non-commercial use only (the script says so before it
   installs it; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
+- **Mac accessibility** exposes transport buttons and mixer values to tools such as Skydive.
+  Use the names Play, Stop, Cycle, Master Volume, Pan and Volume dB.
+  The app includes the optional command-line client in `Contents/Helpers/prowavectl`.
 - **Control interface:** another program on the Mac (a script, or an AI agent through the MCP
   server `prowavectl mcp`) can drive the running app over a Unix socket; see
   [`docs/CONTROL-API.md`](docs/CONTROL-API.md). It is off until you choose Help > Allow Control
@@ -54,7 +57,7 @@ to update this section.
 
 | | Done | Started | Total | Done % |
 | --- | ---: | ---: | ---: | ---: |
-| Menu entries | 170 | 0 | 289 | 58.82% |
+| Menu entries | 173 | 0 | 293 | 59.04% |
 | Roadmap items | 24 | 14 | 77 | 31.17% |
 <!-- status:end -->
 

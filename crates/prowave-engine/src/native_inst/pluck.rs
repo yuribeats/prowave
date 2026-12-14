@@ -57,7 +57,7 @@ pub static PARAMS: [NativeParam; COUNT] = [
     NativeParam::knob("Velocity to Envelope", -100, 100, 50, "%"),
     NativeParam::choice("Invert", 0, 0, &["Off", "On"]),
     NativeParam::knob("Voices", 1, 8, 8, ""),
-    NativeParam::knob("Level", -48, 12, -6, "dB"),
+    NativeParam::knob("Level", -48, 12, -12, "dB"),
 ];
 
 pub fn value_text(k: usize, v: i32) -> String {

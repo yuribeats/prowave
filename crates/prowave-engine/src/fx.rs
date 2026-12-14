@@ -1660,6 +1660,101 @@ impl Pdc {
     }
 }
 
+/// One side-chain feed of a strip: the strip whose sound it is, the effect of this strip (in
+/// the order its plug-in effects run) whose side-chain input hears it, and the samples the
+/// feed waits so that it reaches the effect in time with the strip's own sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyFeed {
+    pub source: u16,
+    pub effect: u8,
+    pub delay: usize,
+}
+
+/// The side-chain feeds of one strip's plug-in effects (see `Command::SetSidechain`), with
+/// their delays: each feed's own, and one on the strip's sound into its effects for a feed
+/// that is later than it (`input_delay`, which is part of the strip's delay compensation).
+/// Made off the audio thread with all its memory.
+#[derive(Clone, Debug, Default)]
+pub struct Sidechain {
+    feeds: [Option<KeyFeed>; crate::plugin_track::SC_SLOTS],
+    lines: [[Line; 2]; crate::plugin_track::SC_SLOTS],
+    input: [Line; 2],
+    input_len: usize,
+    /// The strip's plug-ins were replaced: nothing is fed until the feeds are set again.
+    off: bool,
+}
+
+impl Sidechain {
+    /// Up to [`crate::plugin_track::SC_SLOTS`] feeds (more are left out); delays of at most
+    /// 192 000 samples each.
+    pub fn new(feeds: &[KeyFeed], input_delay: usize) -> Self {
+        let mut s = Self::default();
+        for (k, f) in feeds.iter().take(crate::plugin_track::SC_SLOTS).enumerate() {
+            let f = KeyFeed {
+                delay: f.delay.min(192_000),
+                ..*f
+            };
+            s.lines[k] = [Line::new(f.delay), Line::new(f.delay)];
+            s.feeds[k] = Some(f);
+        }
+        s.input_len = input_delay.min(192_000);
+        s.input = [Line::new(s.input_len), Line::new(s.input_len)];
+        s
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.off || (self.input_len == 0 && self.feeds.iter().all(|f| f.is_none()))
+    }
+
+    /// Feed `k`, when it is on.
+    #[inline]
+    pub fn feed(&self, k: usize) -> Option<KeyFeed> {
+        if self.off {
+            None
+        } else {
+            self.feeds.get(k).copied().flatten()
+        }
+    }
+
+    /// The effect each feed goes to (`SC_NONE`: none), as the strip's plug-ins take it.
+    pub fn map(&self) -> [u8; crate::plugin_track::SC_SLOTS] {
+        std::array::from_fn(|k| {
+            self.feed(k)
+                .map_or(crate::plugin_track::SC_NONE, |f| f.effect)
+        })
+    }
+
+    /// Stops every feed (the strip's plug-ins were replaced). No allocation.
+    pub fn turn_off(&mut self) {
+        self.off = true;
+    }
+
+    /// Empties the delay lines (a locate: what they held belongs to the old position).
+    pub fn clear(&mut self) {
+        for line in self.input.iter_mut().chain(self.lines.iter_mut().flatten()) {
+            line.buf.fill(0.0);
+        }
+    }
+
+    /// The strip's sound on its way into its plug-in effects.
+    #[inline]
+    pub fn delay_input(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.off {
+            return (l, r);
+        }
+        Pdc::through(&mut self.input, self.input_len, l, r)
+    }
+
+    /// Feed `k`'s sound on its way to its effect.
+    #[inline]
+    pub fn delay_key(&mut self, k: usize, l: f32, r: f32) -> (f32, f32) {
+        match (self.feeds.get(k), self.lines.get_mut(k)) {
+            (Some(Some(f)), Some(lines)) => Pdc::through(lines, f.delay, l, r),
+            _ => (l, r),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

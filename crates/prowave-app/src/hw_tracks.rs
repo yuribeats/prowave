@@ -449,6 +449,24 @@ pub fn small_key(
     face
 }
 
+/// A track's record key (R). Not armed: a small key as the others, the letter and an unlit
+/// LED, with no red on it. Armed: the cap latched, and in place of the letter and the LED a
+/// solid red dot in its centre (`theme::RECORD`), as on a hardware record button, so the two
+/// are told apart at a glance. Returns the face rect.
+pub fn record_key(g: &Painter, rect: Rect, armed: bool, pressed: bool, hovered: bool) -> Rect {
+    if !armed {
+        return small_key(g, rect, Cap::Bone, false, pressed, hovered, true, "R", None);
+    }
+    let face = hw::paint_key(g, rect, Cap::Bone, true, hovered);
+    let (c, red) = (face.center(), theme::RECORD());
+    let r = (face.height() * 0.33).clamp(4.0, 6.0);
+    for (grow, alpha) in [(2.5, 0.16), (1.2, 0.34)] {
+        g.circle_filled(c, r + grow, red.gamma_multiply(alpha));
+    }
+    g.circle_filled(c, r, red);
+    face
+}
+
 // ---------------------------------------------------------------------------------------------
 // Header volume slider and pan knob (4.9, 4.4).
 

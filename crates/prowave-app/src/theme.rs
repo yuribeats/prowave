@@ -232,6 +232,7 @@ struct Palette {
     panel: Color32,
     danger: Color32,
     warn: Color32,
+    record: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -275,6 +276,7 @@ const BONE_LOOK: Palette = Palette {
     panel: rgb(0xec, 0xe8, 0xdf),
     danger: rgb(0xd2, 0x2f, 0x0c),
     warn: rgb(0xb8, 0x7a, 0x00),
+    record: rgb(0xd0, 0x12, 0x1b),
 };
 
 /// Graphite Amber: a charcoal body, amber signal, amber digits on dark LCD glass. Text tokens are
@@ -316,6 +318,7 @@ const GRAPHITE_LOOK: Palette = Palette {
     panel: rgb(0x20, 0x20, 0x23),
     danger: rgb(0xff, 0x5a, 0x3c),
     warn: rgb(0xff, 0xb0, 0x00),
+    record: rgb(0xff, 0x3b, 0x30),
 };
 
 #[inline]
@@ -426,6 +429,9 @@ tokens! {
     DANGER => danger;
     /// Warnings.
     WARN => warn;
+    /// Record red: the dot of an armed track's record key, and nothing else. Read on a bone
+    /// key cap in both looks.
+    RECORD => record;
 
     // Names kept from the earlier looks so code written against them still builds.
     ROSE => orange;

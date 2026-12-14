@@ -137,8 +137,11 @@ pub(crate) fn add_tracks_below(p: &mut Project, kind: TrackKind, count: u32) -> 
             break;
         };
         t.indent = indent;
+        let buses = p.bus_strips();
         p.tracks.insert(at, t);
         p.vca_inserted(at);
+        // A new Aux strip between others: the others keep their tracks (`bus_order.rs`).
+        p.buses_follow_insert(&buses, at);
         at += 1;
     }
     p.selected_track = first;
@@ -303,8 +306,11 @@ pub(crate) fn duplicate_settings_of(p: &mut Project, i: usize) -> Option<usize> 
     {
         slot.uid = crate::plugins::new_uid();
     }
+    let buses = p.bus_strips();
     p.tracks.insert(i + 1, copy);
     p.vca_inserted(i + 1);
+    // The copy of an Aux strip takes the next bus; the strips below keep their tracks.
+    p.buses_follow_insert(&buses, i + 1);
     // The shift above moved the copy's own VCA too; the original's is the right one.
     p.tracks[i + 1].vca = p.tracks[i].vca;
     p.selected_track = i + 1;

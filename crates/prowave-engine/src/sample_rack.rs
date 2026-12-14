@@ -1,6 +1,10 @@
 //! The Channel Rack instrument: one sample per channel, played whole on its note (channel 1
 //! on C1, channel 2 on C#1, ...), as the rows of a step sequencer trigger them.
 //!
+//! Every channel is monophonic: a new hit cuts the hit of the same channel that still sounds,
+//! and the hits of the other channels of its choke group (the channels of one drum type: a
+//! second kick cuts the first kick). A cut fades over [`RACK_RELEASE_S`].
+//!
 //! Modelled on the Channel Rack of Lemon Studio (GPL-3.0-or-later,
 //! https://github.com/ItsAlphaNeon/Lemon-Studio), itself a recreation of FL Studio's.
 use crate::plugin_track::BlockProcessor;
@@ -13,6 +17,8 @@ pub const RACK_BASE_NOTE: u8 = 36;
 pub const MAX_RACK_CHANNELS: usize = 64;
 /// Samples sounding at once; the oldest is cut when another starts.
 const VOICES: usize = 64;
+/// A cut hit fades out over this (seconds).
+pub const RACK_RELEASE_S: f64 = 0.012;
 /// Triggers one block can hold.
 const MAX_PENDING: usize = 256;
 
@@ -23,6 +29,9 @@ pub struct RackChannelSpec {
     pub gain_db: f32,
     pub pan: f32,
     pub mute: bool,
+    /// The choke group: a hit cuts the sounding hits of every channel of its group (0: of its
+    /// own channel only).
+    pub choke: u8,
 }
 
 struct Channel {
@@ -33,9 +42,18 @@ struct Channel {
     mute: bool,
     gain_db: f32,
     pan: f32,
+    choke: u8,
 }
 
 impl Channel {
+    fn gain(&self, vel: u8) -> f32 {
+        f32::from(vel.min(127)) / 127.0
+    }
+
+    fn cuts(&self, other: &Self) -> bool {
+        self.choke != 0 && self.choke == other.choke
+    }
+
     /// The left and right gains from the level and pan.
     fn aim(&mut self) {
         let g = 10f32.powf(self.gain_db.clamp(-96.0, 12.0) / 20.0);
@@ -57,6 +75,8 @@ struct Voice {
     pos: usize,
     gain: f32,
     age: u64,
+    /// While it is being cut: the frames of its fade left (0: it plays on).
+    fade: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -72,17 +92,17 @@ pub struct SampleRack {
     voices: [Voice; VOICES],
     pending: Vec<Trigger>,
     started: u64,
+    release_frames: u32,
 }
 
 /// A file read whole and brought to `rate` (linear interpolation), stereo interleaved.
 pub(crate) fn load(path: &Path, rate: u32) -> Result<Vec<f32>, String> {
-    let file = crate::disk::AudioFile::open(path).map_err(|e| e.to_string())?;
-    let src = file.read_stereo().map_err(|e| e.to_string())?;
-    if file.sample_rate == rate || file.sample_rate == 0 {
+    let (source_rate, src) = crate::disk::read_rack_sample(path).map_err(|e| e.to_string())?;
+    if source_rate == rate {
         return Ok(src);
     }
     let frames = src.len() / 2;
-    let ratio = f64::from(file.sample_rate) / f64::from(rate.max(1));
+    let ratio = f64::from(source_rate) / f64::from(rate.max(1));
     let out_frames = (frames as f64 / ratio) as usize;
     let mut out = Vec::with_capacity(out_frames * 2);
     for i in 0..out_frames {
@@ -126,6 +146,7 @@ impl SampleRack {
                     mute: c.mute,
                     gain_db: c.gain_db,
                     pan: c.pan,
+                    choke: c.choke,
                 };
                 ch.aim();
                 ch
@@ -137,6 +158,7 @@ impl SampleRack {
                 voices: [Voice::default(); VOICES],
                 pending: Vec::with_capacity(MAX_PENDING),
                 started: 0,
+                release_frames: (RACK_RELEASE_S * f64::from(sample_rate)).round().max(1.0) as u32,
             },
             errors,
         )
@@ -148,6 +170,19 @@ impl SampleRack {
         };
         if c.mute || c.sample.is_none() {
             return;
+        }
+        // Monophonic: the hit of this channel that still sounds is cut, and those of the
+        // other channels of its choke group.
+        let release = self.release_frames;
+        for v in self.voices.iter_mut().filter(|v| v.active && v.fade == 0) {
+            let same = v.channel == channel
+                || self
+                    .channels
+                    .get(v.channel)
+                    .is_some_and(|other| c.cuts(other));
+            if same {
+                v.fade = release;
+            }
         }
         self.started += 1;
         let slot = self
@@ -168,8 +203,9 @@ impl SampleRack {
             active: true,
             channel,
             pos: 0,
-            gain: f32::from(vel.min(127)) / 127.0,
+            gain: c.gain(vel),
             age: self.started,
+            fade: 0,
         };
     }
 }
@@ -229,8 +265,16 @@ impl BlockProcessor for SampleRack {
                     v.active = false;
                     continue;
                 }
-                l += s[v.pos * 2] * c.gain_l * v.gain;
-                r += s[v.pos * 2 + 1] * c.gain_r * v.gain;
+                let mut g = v.gain;
+                if v.fade > 0 {
+                    g *= v.fade as f32 / self.release_frames as f32;
+                    v.fade -= 1;
+                    if v.fade == 0 {
+                        v.active = false;
+                    }
+                }
+                l += s[v.pos * 2] * c.gain_l * g;
+                r += s[v.pos * 2 + 1] * c.gain_r * g;
                 v.pos += 1;
             }
             out.0[i] = l;
@@ -266,9 +310,48 @@ mod tests {
                 mute: false,
                 gain_db: 0.0,
                 pan: 0.0,
+                choke: 0,
             });
         }
         rack
+    }
+
+    /// How many hits sound.
+    fn sounding(rack: &SampleRack) -> usize {
+        rack.voices.iter().filter(|v| v.active).count()
+    }
+
+    #[test]
+    fn a_new_hit_cuts_the_hit_of_its_channel_and_of_its_choke_group() {
+        let long = vec![0.5f32; 48_000 * 2];
+        let mut rack = rack_with(&[&long, &long, &long]);
+        // Channels 1 and 2 are both kicks; channel 3 is another drum.
+        rack.channels[0].choke = 1;
+        rack.channels[1].choke = 1;
+        let (mut l, mut r) = (vec![0.0f32; 4_800], vec![0.0f32; 4_800]);
+        let mut play = |rack: &mut SampleRack, note: Option<u8>| {
+            if let Some(n) = note {
+                rack.midi(0x90, n, 127, 0);
+            }
+            rack.process((&[], &[]), (&mut l, &mut r));
+            (l[0], l[4_799])
+        };
+        play(&mut rack, Some(36));
+        play(&mut rack, Some(38));
+        assert_eq!(sounding(&rack), 2, "another drum does not cut the kick");
+        // The same channel again: the first hit fades out in 12 ms, with no jump.
+        let (first, last) = play(&mut rack, Some(36));
+        assert_eq!(sounding(&rack), 2);
+        assert!(
+            first > 1.4 && (last - 1.0).abs() < 1e-4,
+            "{first} then {last}"
+        );
+        // The other kick channel cuts it too; the other drum plays on.
+        play(&mut rack, Some(37));
+        assert_eq!(sounding(&rack), 2);
+        assert!(rack.voices.iter().any(|v| v.active && v.channel == 1));
+        assert!(rack.voices.iter().any(|v| v.active && v.channel == 2));
+        assert!(!rack.voices.iter().any(|v| v.active && v.channel == 0));
     }
 
     #[test]

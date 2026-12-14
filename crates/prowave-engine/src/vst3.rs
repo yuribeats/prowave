@@ -1055,6 +1055,50 @@ pub fn unpack_state(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((comp, ctrl))
 }
 
+/// Parses a standard Steinberg `.vstpreset` file (48-byte `VST3` header + `List` table with
+/// `Comp` and optional `Cont` chunks), returning `(component_state, controller_state)`.
+pub fn parse_vstpreset(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if bytes.len() < 48 || &bytes[0..4] != b"VST3" {
+        return None;
+    }
+    let list_off = i64::from_le_bytes(bytes[40..48].try_into().ok()?);
+    let list_off = usize::try_from(list_off).ok()?;
+    if list_off.checked_add(8)? > bytes.len() || &bytes[list_off..list_off + 4] != b"List" {
+        return None;
+    }
+    let count = i32::from_le_bytes(bytes[list_off + 4..list_off + 8].try_into().ok()?);
+    if count <= 0 || count > 1024 {
+        return None;
+    }
+    let mut comp: Option<Vec<u8>> = None;
+    let mut cont: Vec<u8> = Vec::new();
+    for i in 0..count as usize {
+        let entry = list_off.checked_add(8)?.checked_add(i.checked_mul(20)?)?;
+        if entry.checked_add(20)? > bytes.len() {
+            return None;
+        }
+        let id = &bytes[entry..entry + 4];
+        let off = usize::try_from(i64::from_le_bytes(
+            bytes[entry + 4..entry + 12].try_into().ok()?,
+        ))
+        .ok()?;
+        let size = usize::try_from(i64::from_le_bytes(
+            bytes[entry + 12..entry + 20].try_into().ok()?,
+        ))
+        .ok()?;
+        let end = off.checked_add(size)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if id == b"Comp" {
+            comp = Some(bytes[off..end].to_vec());
+        } else if id == b"Cont" {
+            cont = bytes[off..end].to_vec();
+        }
+    }
+    Some((comp?, cont))
+}
+
 impl Vst3Handle {
     /// "Vendor: Name".
     pub fn name(&self) -> &str {
@@ -1101,6 +1145,145 @@ impl Vst3Handle {
             }
         }
         true
+    }
+
+    /// Restores settings from a `.vstpreset` file's raw bytes.
+    pub fn load_vstpreset(&self, bytes: &[u8]) -> bool {
+        let Some((comp, cont)) = parse_vstpreset(bytes) else {
+            return false;
+        };
+        self.set_state(&pack_state(&comp, &cont))
+    }
+
+    /// Finds the controller's program-change parameter (`kIsProgramChange`): returns
+    /// `(param_index, step_count)`.
+    fn program_change_param(&self) -> Option<(usize, i32)> {
+        use vst3::Steinberg::Vst::ParameterInfo_::ParameterFlags_::kIsProgramChange;
+        let c = self.0.controller.as_ref()?;
+        let count = self.0.param_ids.len();
+        let mut fallback: Option<(usize, i32)> = None;
+        for index in 0..count {
+            // SAFETY: UI-thread controller call into a zeroed struct it fills.
+            let info = unsafe {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                if c.getParameterInfo(index as i32, &mut info) != kResultOk {
+                    continue;
+                }
+                info
+            };
+            if info.flags & kIsProgramChange != 0 {
+                if info.unitId == 0 {
+                    return Some((index, info.stepCount.max(0)));
+                }
+                fallback.get_or_insert((index, info.stepCount.max(0)));
+            }
+        }
+        fallback
+    }
+
+    /// The plug-in's built-in programs from `IUnitInfo` (`getProgramListCount` /
+    /// `getProgramListInfo` / `getProgramName`), as `(program_index, name)`.
+    pub fn factory_presets(&self) -> Vec<(i32, String)> {
+        use vst3::Steinberg::Vst::{
+            kNoProgramListId, IUnitInfo, IUnitInfoTrait, ProgramListInfo, UnitInfo,
+        };
+        let Some(c) = self.0.controller.as_ref() else {
+            return Vec::new();
+        };
+        let Some(unit_info) = c.cast::<IUnitInfo>() else {
+            return Vec::new();
+        };
+        // SAFETY: UI-thread COM calls on a valid IUnitInfo pointer.
+        unsafe {
+            let list_count = unit_info.getProgramListCount();
+            if list_count <= 0 {
+                return Vec::new();
+            }
+            // Prefer the root unit's program list; fall back to the first non-empty list.
+            let mut target_list_id: Option<i32> = None;
+            let unit_count = unit_info.getUnitCount().clamp(0, 256);
+            for u in 0..unit_count {
+                let mut ui: UnitInfo = std::mem::zeroed();
+                if unit_info.getUnitInfo(u, &mut ui) == kResultOk
+                    && ui.id == 0
+                    && ui.programListId != kNoProgramListId
+                {
+                    target_list_id = Some(ui.programListId);
+                    break;
+                }
+            }
+            let mut chosen: Option<ProgramListInfo> = None;
+            for i in 0..list_count.min(64) {
+                let mut info: ProgramListInfo = std::mem::zeroed();
+                if unit_info.getProgramListInfo(i, &mut info) != kResultOk || info.programCount <= 0
+                {
+                    continue;
+                }
+                if target_list_id == Some(info.id) {
+                    chosen = Some(info);
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some(info);
+                }
+            }
+            let Some(info) = chosen else {
+                return Vec::new();
+            };
+            let n = info.programCount.min(4096);
+            let mut out = Vec::with_capacity(n as usize);
+            for p in 0..n {
+                let mut name: vst3::Steinberg::Vst::String128 = [0; 128];
+                if unit_info.getProgramName(info.id, p, &mut name) == kResultOk {
+                    let s = crate::vst3_host::read_string128(&name);
+                    let label = if s.trim().is_empty() {
+                        format!("Program {}", p + 1)
+                    } else {
+                        s
+                    };
+                    out.push((p, label));
+                }
+            }
+            out
+        }
+    }
+
+    /// Selects built-in program `number` by driving the controller's `kIsProgramChange` parameter.
+    pub fn set_factory_preset(&self, number: i32) -> bool {
+        if number < 0 {
+            return false;
+        }
+        let Some((param_idx, steps)) = self.program_change_param() else {
+            return false;
+        };
+        let denom = if steps > 0 {
+            steps
+        } else {
+            let count = self.factory_presets().len() as i32;
+            (count - 1).max(1)
+        };
+        let norm = (f64::from(number) / f64::from(denom)).clamp(0.0, 1.0);
+        self.edit_parameter(param_idx, norm);
+        true
+    }
+
+    /// The currently selected built-in program, if the plug-in exposes `kIsProgramChange` and `IUnitInfo`.
+    pub fn present_preset(&self) -> Option<(i32, String)> {
+        let (param_idx, steps) = self.program_change_param()?;
+        let norm = self.parameter(param_idx)?;
+        let presets = self.factory_presets();
+        let denom = if steps > 0 {
+            steps
+        } else {
+            (presets.len() as i32 - 1).max(1)
+        };
+        let idx = (norm * f64::from(denom))
+            .round()
+            .clamp(0.0, f64::from(denom)) as i32;
+        if let Some((_, name)) = presets.iter().find(|(n, _)| *n == idx) {
+            return Some((idx, name.clone()));
+        }
+        self.parameter_text(param_idx, norm).map(|name| (idx, name))
     }
 
     /// How many parameters the controller has.
@@ -1273,6 +1456,37 @@ mod tests {
         assert_eq!(unpack_state(&b[..10]), None);
         let empty = pack_state(b"", b"");
         assert_eq!(unpack_state(&empty), Some((&b""[..], &b""[..])));
+    }
+
+    #[test]
+    fn parse_vstpreset_extracts_comp_and_cont_chunks() {
+        let comp = b"component-data-123";
+        let cont = b"controller-data-456";
+        let comp_off = 48u64;
+        let cont_off = comp_off + comp.len() as u64;
+        let list_off = cont_off + cont.len() as u64;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"VST3");
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&[b'0'; 32]); // 32-byte class ID
+        buf.extend_from_slice(&(list_off as i64).to_le_bytes());
+        assert_eq!(buf.len(), 48);
+        buf.extend_from_slice(comp);
+        buf.extend_from_slice(cont);
+        buf.extend_from_slice(b"List");
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        // Entry 0: Comp
+        buf.extend_from_slice(b"Comp");
+        buf.extend_from_slice(&(comp_off as i64).to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as i64).to_le_bytes());
+        // Entry 1: Cont
+        buf.extend_from_slice(b"Cont");
+        buf.extend_from_slice(&(cont_off as i64).to_le_bytes());
+        buf.extend_from_slice(&(cont.len() as i64).to_le_bytes());
+
+        assert_eq!(parse_vstpreset(&buf), Some((comp.to_vec(), cont.to_vec())));
+        assert_eq!(parse_vstpreset(b"not a preset"), None);
+        assert_eq!(parse_vstpreset(&buf[..47]), None);
     }
 
     #[test]

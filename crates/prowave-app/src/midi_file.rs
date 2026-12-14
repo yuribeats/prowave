@@ -691,7 +691,11 @@ pub fn import_path_at(p: &mut Project, path: &std::path::Path, at: f64) -> Resul
         return Err("the file is too big for a MIDI file".into());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut file = parse(&bytes)?;
+    import_at(p, parse(&bytes)?, at)
+}
+
+/// Import an already decoded file using the same placement as a file on disk.
+pub(crate) fn import_at(p: &mut Project, mut file: MidiFile, at: f64) -> Result<usize, String> {
     let shift = (at.max(0.0) * f64::from(file.ppq.max(1))).round() as u64;
     if shift > 0 {
         for t in &mut file.tracks {

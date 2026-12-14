@@ -14,15 +14,15 @@ use objc2_core_audio::{
     kAudioDeviceProcessorOverload, kAudioDevicePropertyBufferFrameSize,
     kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceUID,
     kAudioDevicePropertyIOThreadOSWorkgroup, kAudioDevicePropertyLatency,
-    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
-    kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyStreams,
-    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
-    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioStreamPropertyLatency,
-    AudioConvertHostTimeToNanos, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
-    AudioDeviceIOProc, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
-    AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyPreferredChannelsForStereo,
+    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreamConfiguration,
+    kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioStreamPropertyLatency, AudioConvertHostTimeToNanos, AudioDeviceCreateIOProcID,
+    AudioDeviceDestroyIOProcID, AudioDeviceIOProc, AudioDeviceIOProcID, AudioDeviceStart,
+    AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
     AudioObjectPropertySelector, AudioObjectRemovePropertyListener, AudioObjectSetPropertyData,
@@ -39,7 +39,8 @@ use std::time::Duration;
 pub const DEFAULT_BUFFER_FRAMES: u32 = 64;
 /// Input channels passed on (the rest of a large interface is not read).
 const MAX_IN_CHANNELS: usize = crate::capture::MAX_INPUT_CHANNELS;
-/// Output channels written (the engine renders a stereo pair into the first two).
+/// Output channels written (the engine renders a stereo pair into two of them, see
+/// [`DuplexInfo::stereo_out`]; the rest are silent).
 const MAX_OUT_CHANNELS: usize = 64;
 /// Frames one callback can carry; larger requests are cut to this.
 const MAX_FRAMES: usize = 8192;
@@ -64,6 +65,24 @@ pub struct DeviceInfo {
     pub outputs: usize,
     pub default_input: bool,
     pub default_output: bool,
+}
+
+impl Devices {
+    /// A USB interface can finish enumerating while Core Audio opens the
+    /// fallback. Only switch before playback, and only to the exact saved IDs.
+    pub(crate) fn retry_after_fallback(
+        &self,
+        active: (Option<&str>, Option<&str>),
+        available: &[DeviceInfo],
+    ) -> bool {
+        let output = self.output.as_deref();
+        let input = self.input.as_deref().filter(|_| self.with_input);
+        let different = output.is_some_and(|uid| Some(uid) != active.0)
+            || input.is_some_and(|uid| Some(uid) != active.1);
+        different
+            && output.is_none_or(|uid| available.iter().any(|d| d.uid == uid && d.outputs > 0))
+            && input.is_none_or(|uid| available.iter().any(|d| d.uid == uid && d.inputs > 0))
+    }
 }
 
 /// Every audio device, in the system's order.
@@ -111,6 +130,11 @@ pub struct DuplexInfo {
     pub buffer_frames: u32,
     pub in_channels: usize,
     pub out_channels: usize,
+    /// The two output channels the Stereo Out plays on (left, right), counted from 0: the
+    /// output device's preferred stereo pair (Audio MIDI Setup > Configure Speakers), or the
+    /// pair forced with [`crate::set_stereo_out_override`]; the first two when neither is a
+    /// pair this device has. Read when the device is opened, not followed afterwards.
+    pub stereo_out: (usize, usize),
     /// Leading input channels of the device that belong to the output device.
     pub in_skip: usize,
     /// What the device reports beyond the buffer: converter, driver and safety offset.
@@ -128,6 +152,9 @@ pub struct Block<'a> {
     /// `frames * out_channels` samples, zeroed before the callback.
     pub output: &'a mut [f32],
     pub out_channels: usize,
+    /// The channels of `output` the stereo mix goes to (left, right), counted from 0. Both
+    /// are below `out_channels` unless the device has one channel only (then `(0, 1)`).
+    pub stereo_out: (usize, usize),
     /// From now until the first output frame is heard.
     pub output_latency_us: u32,
     /// From when the first input frame reached the converter until now.
@@ -184,6 +211,7 @@ struct Ctx<F> {
     in_skip: usize,
     in_channels: usize,
     out_channels: usize,
+    stereo_out: (usize, usize),
     in_extra_ns: u64,
     out_extra_ns: u64,
 }
@@ -199,6 +227,7 @@ impl<F> Ctx<F> {
             in_skip: 0,
             in_channels: 0,
             out_channels: 0,
+            stereo_out: (0, 1),
             in_extra_ns: 0,
             out_extra_ns: 0,
         }
@@ -210,6 +239,13 @@ impl<F> Ctx<F> {
         self.in_skip = info.in_skip;
         self.in_channels = info.in_channels.min(MAX_IN_CHANNELS);
         self.out_channels = info.out_channels.min(MAX_OUT_CHANNELS);
+        // A pair the (cut) channel count does not hold is not passed on.
+        let (l, r) = info.stereo_out;
+        self.stereo_out = if l != r && l < self.out_channels && r < self.out_channels {
+            (l, r)
+        } else {
+            (0, 1)
+        };
         self.in_extra_ns = frames_to_ns(info.input_latency_frames, info.sample_rate);
         self.out_extra_ns = frames_to_ns(info.output_latency_frames, info.sample_rate);
     }
@@ -354,6 +390,20 @@ impl Opened {
         if out_channels == 0 {
             return Err("the device has no output channels".into());
         }
+        // The pair is the output device's own, also when the callback runs on an aggregate:
+        // the output device is the aggregate's first sub-device, so its output channels keep
+        // their numbers there (`channel_layout` takes only those).
+        let preferred = get::<[u32; 2]>(
+            out_dev,
+            kAudioDevicePropertyPreferredChannelsForStereo,
+            kAudioObjectPropertyScopeOutput,
+        )
+        .map(|[l, r]| (l, r));
+        let stereo_out = crate::output::stereo_out(
+            preferred,
+            crate::output::stereo_out_override(),
+            out_channels,
+        );
         // The latencies of the real devices; an aggregate's own figures are not documented.
         let in_lat = in_dev.map_or(0, |d| extra_latency(d, kAudioObjectPropertyScopeInput));
         let out_lat = extra_latency(out_dev, kAudioObjectPropertyScopeOutput);
@@ -368,6 +418,7 @@ impl Opened {
             buffer_frames: frames,
             in_channels,
             out_channels,
+            stereo_out,
             in_skip,
             input_latency_frames: in_lat,
             output_latency_frames: out_lat,
@@ -932,6 +983,7 @@ unsafe fn run_block<F: FnMut(Block<'_>)>(
         in_channels: ic,
         output: rendered,
         out_channels: oc,
+        stereo_out: ctx.stereo_out,
         output_latency_us,
         input_latency_us,
         now_ns: host_ns(now.mHostTime, 0),

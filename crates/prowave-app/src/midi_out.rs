@@ -42,6 +42,23 @@ pub struct Route {
     /// How much earlier than its audio frame each message goes out, in nanoseconds: the
     /// device's measured delay, so its sound coming back lines up with the song.
     pub advance_ns: u64,
+    /// More destinations after `port` and `channel`: (port, channel).
+    pub more: Vec<(String, u8)>,
+}
+
+impl Route {
+    /// Every destination, the first one first, each (port, channel) once.
+    pub fn dests(&self) -> Vec<(String, u8)> {
+        let mut out: Vec<(String, u8)> = Vec::new();
+        let first = self.port.iter().map(|p| (p.clone(), self.channel));
+        for (port, channel) in first.chain(self.more.iter().cloned()) {
+            let dest = (port, channel.clamp(1, 16));
+            if !dest.0.is_empty() && !out.contains(&dest) {
+                out.push(dest);
+            }
+        }
+        out
+    }
 }
 
 /// The ports MIDI clock goes to (Send MIDI Clock), kept for this computer.
@@ -69,6 +86,14 @@ pub fn clock_ports() -> Vec<String> {
             .unwrap_or_default()
     })
     .clone()
+}
+
+/// Keep the Mac's port choices when changing songs. Never echo timing
+/// or transport to the port the current song is following.
+pub fn clock_targets(following: Option<&str>) -> Vec<String> {
+    let mut enabled = clock_ports();
+    enabled.retain(|name| Some(name.as_str()) != following);
+    enabled
 }
 
 /// Turns MIDI clock to `port` on or off, and remembers it.
@@ -186,6 +211,10 @@ pub fn routes_of(p: &Project) -> Vec<Route> {
                     program: t.midi_program,
                     bank: t.midi_bank,
                     advance_ns: 0,
+                    more: (t.midi_io.outs.iter())
+                        .take(crate::midi_routing::MAX_OUTS - 1)
+                        .map(|d| (d.port.clone(), d.channel))
+                        .collect(),
                 }
             } else {
                 Route::default()
@@ -227,6 +256,7 @@ pub struct MidiOut {
     test: Arc<Mutex<Option<(String, u8)>>>,
     routes: Arc<Mutex<Vec<Route>>>,
     mtc_port: Arc<Mutex<Option<String>>>,
+    clock_input: Arc<Mutex<Option<String>>>,
     last: Vec<Route>,
     last_mtc: Option<String>,
     stop: Arc<AtomicBool>,
@@ -244,7 +274,9 @@ impl MidiOut {
         let stop = Arc::new(AtomicBool::new(false));
         let panic = Arc::new(AtomicU32::new(0));
         let test = Arc::new(Mutex::new(None));
+        let clock_input = Arc::new(Mutex::new(None));
         let ports = Ports {
+            clock_input: clock_input.clone(),
             routes: routes.clone(),
             mtc: mtc_port.clone(),
         };
@@ -266,6 +298,7 @@ impl MidiOut {
             test,
             routes,
             mtc_port,
+            clock_input,
             last: Vec::new(),
             last_mtc: None,
             stop,
@@ -289,6 +322,11 @@ impl MidiOut {
     /// Call once per frame: passes the tracks' ports, channels and sounds, and the port of MIDI
     /// Time Code, on when they changed.
     pub fn sync(&mut self, p: &Project) {
+        if let Ok(mut input) = self.clock_input.lock() {
+            if *input != p.midi_clock_in {
+                input.clone_from(&p.midi_clock_in);
+            }
+        }
         let now = routes_of(p);
         if now != self.last {
             if let Ok(mut routes) = self.routes.lock() {
@@ -316,6 +354,7 @@ impl Drop for MidiOut {
 
 /// What the app tells the sender, shared with it: the routes and the MTC port.
 struct Ports {
+    clock_input: Arc<Mutex<Option<String>>>,
     routes: Arc<Mutex<Vec<Route>>>,
     mtc: Arc<Mutex<Option<String>>>,
 }
@@ -485,16 +524,18 @@ impl Sender {
             if before == after {
                 continue;
             }
-            if let Some(port) = &before.port {
-                if before.port != after.port || before.channel != after.channel {
-                    self.release_track(track as u16, port, before.channel);
+            let (was, is) = (before.dests(), after.dests());
+            for (port, channel) in &was {
+                if !is.contains(&(port.clone(), *channel)) {
+                    self.release_track(track as u16, port, *channel);
                 }
             }
-            if let Some(port) = after.port.clone() {
-                let same_device = before.port.as_deref() == Some(port.as_str());
-                if !same_device || before.program != after.program || before.bank != after.bank {
-                    for msg in program_messages(after.channel, after.program, after.bank) {
-                        self.emit(&port, &msg, 0);
+            let new_sound = before.program != after.program || before.bank != after.bank;
+            for (port, channel) in &is {
+                let same_device = was.iter().any(|(p, _)| p == port);
+                if !same_device || new_sound {
+                    for msg in program_messages(*channel, after.program, after.bank) {
+                        self.emit(port, &msg, 0);
                     }
                 }
             }
@@ -527,8 +568,9 @@ impl Sender {
         self.release_all();
         let mut ports: Vec<String> = self
             .current_routes()
-            .into_iter()
-            .filter_map(|r| r.port)
+            .iter()
+            .flat_map(Route::dests)
+            .map(|(port, _)| port)
             .collect();
         ports.sort();
         ports.dedup();
@@ -541,60 +583,73 @@ impl Sender {
         }
     }
 
-    fn route_of(&self, track: u16) -> Option<(String, u8, u64)> {
+    /// Where `track` sends: its destinations and how much early.
+    fn route_of(&self, track: u16) -> Option<(Vec<(String, u8)>, u64)> {
         let routes = self.ports.routes.lock().ok()?;
         let r = routes.get(track as usize)?;
-        Some((r.port.clone()?, r.channel.clamp(1, 16), r.advance_ns))
+        let dests = r.dests();
+        (!dests.is_empty()).then_some((dests, r.advance_ns))
     }
 
     fn send(&mut self, mut ev: MidiOutEvent) {
         if ev.system != 0 {
             let (bytes, n) = system_message(ev.system, ev.spp);
-            for port in clock_ports() {
+            let targets = match self.ports.clock_input.lock() {
+                Ok(input) => clock_targets(input.as_deref()),
+                Err(_) => return,
+            };
+            for port in targets {
                 self.emit(&port, &bytes[..n], ev.at_ns);
             }
             return;
         }
-        let Some((port, channel, advance)) = self.route_of(ev.track) else {
+        let Some((dests, advance)) = self.route_of(ev.track) else {
             return;
         };
         if ev.at_ns != 0 {
             // Never 0, which means "now".
             ev.at_ns = ev.at_ns.saturating_sub(advance).max(1);
         }
+        if ev.controller && ev.pitch == SYSEX_BYTE {
+            // System Exclusive has no channel: once to each port.
+            let mut ports: Vec<&str> = Vec::new();
+            for (port, _) in &dests {
+                if !ports.contains(&port.as_str()) {
+                    ports.push(port);
+                }
+            }
+            self.sysex_byte(ev.track, &ports, ev.value.min(255) as u8, ev.at_ns);
+            return;
+        }
+        for (port, channel) in &dests {
+            self.send_to(ev, port, *channel);
+        }
+    }
+
+    /// One note or controller of a track to one of its destinations.
+    fn send_to(&mut self, ev: MidiOutEvent, port: &str, channel: u8) {
         if ev.controller {
             match ev.pitch {
                 PITCH_BEND => {
-                    self.emit(&port, &pitch_bend_message(channel, ev.value), ev.at_ns);
+                    self.emit(port, &pitch_bend_message(channel, ev.value), ev.at_ns);
                 }
                 CHANNEL_PRESSURE => {
-                    self.emit(
-                        &port,
-                        &channel_pressure_message(channel, ev.value),
-                        ev.at_ns,
-                    );
-                }
-                SYSEX_BYTE => {
-                    self.sysex_byte(ev.track, &port, ev.value.min(255) as u8, ev.at_ns);
+                    self.emit(port, &channel_pressure_message(channel, ev.value), ev.at_ns);
                 }
                 number => {
-                    self.emit(
-                        &port,
-                        &controller_message(channel, number, ev.vel),
-                        ev.at_ns,
-                    );
+                    self.emit(port, &controller_message(channel, number, ev.vel), ev.at_ns);
                 }
             }
             return;
         }
-        let key = (ev.track, port.clone(), channel, ev.pitch);
+        let key = (ev.track, port.to_string(), channel, ev.pitch);
         if ev.on {
             self.sounding.insert(key);
         } else if !self.sounding.remove(&key) {
             // Its Note On never went out (no port, or another one): nothing to release.
             return;
         }
-        self.emit(&port, &message(ev.on, channel, ev.pitch, ev.vel), ev.at_ns);
+        self.emit(port, &message(ev.on, channel, ev.pitch, ev.vel), ev.at_ns);
     }
 
     /// Sends a MIDI Time Code message to the project's MTC port, if it names one.
@@ -608,7 +663,7 @@ impl Sender {
     /// One byte of a System Exclusive message. The message starts at 0xF0 and goes out whole at
     /// its 0xF7 (at that byte's time); bytes that come without a start are ignored, and a
     /// message that grows too long is dropped.
-    fn sysex_byte(&mut self, track: u16, port: &str, byte: u8, at_ns: u64) {
+    fn sysex_byte(&mut self, track: u16, ports: &[&str], byte: u8, at_ns: u64) {
         let done = {
             let buf = self.sysex.entry(track).or_default();
             if byte == 0xf0 {
@@ -628,7 +683,9 @@ impl Sender {
             }
         };
         if let Some(message) = done {
-            self.emit(port, &message, at_ns);
+            for port in ports {
+                self.emit(port, &message, at_ns);
+            }
         }
     }
 
@@ -742,6 +799,7 @@ mod tests {
                 mtc: mtc_rx,
             },
             Ports {
+                clock_input: Arc::default(),
                 routes: shared.clone(),
                 mtc: Arc::new(Mutex::new(None)),
             },
@@ -871,7 +929,17 @@ mod tests {
                 program: Some(9),
                 bank: Some(2),
                 advance_ns: 0,
+                more: Vec::new(),
             }
+        );
+        // The destinations after the first one.
+        p.tracks[1].midi_io.outs = vec![crate::midi_routing::MidiDest {
+            port: "Bass".into(),
+            channel: 1,
+        }];
+        assert_eq!(
+            routes_of(&p)[1].dests(),
+            [("Synth".to_string(), 3), ("Bass".to_string(), 1)]
         );
     }
 
@@ -934,7 +1002,7 @@ mod tests {
             channel: 2,
             program: Some(40),
             bank: Some(1),
-            advance_ns: 0,
+            ..Route::default()
         }];
         pump(&mut sender);
         assert_eq!(
@@ -1041,6 +1109,7 @@ mod tests {
                 mtc: mtc_rx,
             },
             Ports {
+                clock_input: Arc::default(),
                 routes,
                 mtc: Arc::new(Mutex::new(None)),
             },
@@ -1122,6 +1191,108 @@ mod tests {
         );
     }
 
+    /// A route to `port` on `channel` and to `more`.
+    fn layered(port: &str, channel: u8, more: &[(&str, u8)]) -> Route {
+        Route {
+            more: more.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
+            ..route(port, channel)
+        }
+    }
+
+    #[test]
+    fn a_track_with_several_destinations_sends_to_each_once() {
+        // Two devices on the same channel, and one device on a second channel; the first
+        // destination named again is not sent to twice.
+        let routes = vec![layered(
+            "Muse",
+            1,
+            &[("Sub 25", 1), ("Muse", 2), ("Muse", 1)],
+        )];
+        let (mut sender, mut tx, log, _routes, _) = rig(routes);
+        assert!(tx.push(ev(0, true, 60)).is_ok());
+        assert!(tx.push(ctl(0, PITCH_BEND, 8192)).is_ok());
+        assert!(tx.push(ev(0, false, 60)).is_ok());
+        pump(&mut sender);
+        assert_eq!(
+            sent(&log),
+            vec![
+                ("Muse".to_string(), vec![0x90, 60, 90]),
+                ("Sub 25".to_string(), vec![0x90, 60, 90]),
+                ("Muse".to_string(), vec![0x91, 60, 90]),
+                ("Muse".to_string(), vec![0xe0, 0, 0x40]),
+                ("Sub 25".to_string(), vec![0xe0, 0, 0x40]),
+                ("Muse".to_string(), vec![0xe1, 0, 0x40]),
+                ("Muse".to_string(), vec![0x80, 60, 90]),
+                ("Sub 25".to_string(), vec![0x80, 60, 90]),
+                ("Muse".to_string(), vec![0x81, 60, 90]),
+            ]
+        );
+        assert!(sender.sounding.is_empty());
+        // System Exclusive has no channel: once to each port.
+        log.lock().unwrap().clear();
+        for b in [0xf0u8, 0x41, 0xf7] {
+            assert!(tx.push(ctl(0, SYSEX_BYTE, u16::from(b))).is_ok());
+        }
+        pump(&mut sender);
+        assert_eq!(
+            sent(&log),
+            vec![
+                ("Muse".to_string(), vec![0xf0, 0x41, 0xf7]),
+                ("Sub 25".to_string(), vec![0xf0, 0x41, 0xf7]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_destination_taken_away_releases_its_notes_and_the_others_play_on() {
+        let (mut sender, mut tx, log, routes, panic) =
+            rig(vec![layered("A", 1, &[("B", 1), ("C", 5)])]);
+        assert!(tx.push(ev(0, true, 60)).is_ok());
+        pump(&mut sender);
+        log.lock().unwrap().clear();
+        *routes.lock().unwrap() = vec![layered("A", 1, &[("C", 5)])];
+        pump(&mut sender);
+        assert_eq!(sent(&log), vec![("B".to_string(), vec![0x80, 60, 0])]);
+        assert_eq!(sender.sounding.len(), 2, "A and C still sound");
+        // The first port taken away: the others stay.
+        log.lock().unwrap().clear();
+        *routes.lock().unwrap() = vec![Route {
+            port: None,
+            ..layered("A", 1, &[("C", 5)])
+        }];
+        pump(&mut sender);
+        assert_eq!(sent(&log), vec![("A".to_string(), vec![0x80, 60, 0])]);
+        assert!(tx.push(ev(0, false, 60)).is_ok());
+        pump(&mut sender);
+        assert_eq!(sent(&log).last().unwrap().1, vec![0x84, 60, 90]);
+        // Panic reaches every destination's port.
+        *routes.lock().unwrap() = vec![layered("A", 1, &[("B", 1)])];
+        pump(&mut sender);
+        log.lock().unwrap().clear();
+        panic.fetch_add(1, Ordering::AcqRel);
+        pump(&mut sender);
+        let ports: HashSet<String> = sent(&log).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(ports, HashSet::from(["A".to_string(), "B".to_string()]));
+    }
+
+    #[test]
+    fn a_new_destination_gets_the_tracks_sound() {
+        let with_sound = |more: &[(&str, u8)]| Route {
+            program: Some(5),
+            ..layered("A", 1, more)
+        };
+        let (mut sender, _tx, log, routes, _) = rig(vec![with_sound(&[])]);
+        pump(&mut sender);
+        assert_eq!(sent(&log), vec![("A".to_string(), vec![0xc0, 5])]);
+        *routes.lock().unwrap() = vec![with_sound(&[("B", 3)])];
+        pump(&mut sender);
+        assert_eq!(
+            sent(&log)[1..],
+            [("B".to_string(), vec![0xc2, 5])],
+            "only the new device"
+        );
+    }
+
     #[test]
     fn midi_clock_goes_to_the_clock_ports_and_nowhere_else() {
         let (mut sender, mut tx, log, _routes, _) = rig(vec![route("Synth", 1)]);
@@ -1137,6 +1308,16 @@ mod tests {
         assert!(tx.push(sys(0xF2, 16)).is_ok());
         assert!(tx.push(ev(0, true, 60)).is_ok());
         pump(&mut sender);
+        // Following the box suspends just its clock and transport. A song
+        // change restores them without changing the saved output choices.
+        *sender.ports.clock_input.lock().unwrap() = Some("Clock Box 5e1c".to_owned());
+        for status in [0xf8, 0xfa, 0xfb, 0xfc, 0xf2] {
+            assert!(tx.push(sys(status, 0)).is_ok());
+        }
+        pump(&mut sender);
+        *sender.ports.clock_input.lock().unwrap() = None;
+        assert!(tx.push(sys(0xfc, 0)).is_ok());
+        pump(&mut sender);
         set_clock_port("Clock Box 5e1c", false);
         let out: Vec<_> = sent(&log)
             .into_iter()
@@ -1149,6 +1330,7 @@ mod tests {
                 ("Clock Box 5e1c".to_string(), vec![0xf8]),
                 ("Clock Box 5e1c".to_string(), vec![0xf2, 16, 0]),
                 ("Synth".to_string(), vec![0x90, 60, 90]),
+                ("Clock Box 5e1c".to_string(), vec![0xfc]),
             ]
         );
     }

@@ -457,12 +457,15 @@ pub(crate) mod rig {
         pub h: Harness,
         pub p: Project,
         pub s: crate::UiState,
+        /// The project when the last gesture ended (what the app's Undo history holds).
+        base: Project,
     }
 
     impl Rig {
         pub fn new(p: Project) -> Self {
             let mut r = Self {
                 h: Harness::new(1400.0, 600.0),
+                base: p.clone(),
                 p,
                 s: crate::UiState::new(),
             };
@@ -481,6 +484,16 @@ pub(crate) mod rig {
                 crate::tracks_area::show(ui, p, s, &meters);
                 crate::key_commands::handle(&ctx, p, s);
             });
+        }
+
+        /// The end of a gesture, as the app makes its Undo step (`History::settle`): the
+        /// regions the gesture placed win over the MIDI regions under them, and no MIDI
+        /// region is left on another, whatever the gesture was.
+        pub fn commit(&mut self) {
+            let done = self.p.settle_midi_since(&self.base, false);
+            done.follow_selection(&mut self.s.tracks);
+            crate::midi_overlap::assert_settled(&self.p);
+            self.base = self.p.clone();
         }
 
         /// The lanes on screen.
@@ -522,6 +535,7 @@ pub(crate) mod rig {
             self.frame(vec![up]);
             self.h.modifiers = Modifiers::NONE;
             self.frame(vec![]);
+            self.commit();
         }
 
         /// The button pressed at `at` and held (with `mods`).
@@ -540,6 +554,7 @@ pub(crate) mod rig {
             self.frame(vec![up]);
             self.h.modifiers = Modifiers::NONE;
             self.frame(vec![]);
+            self.commit();
         }
 
         pub fn click(&mut self, at: Pos2, mods: Modifiers) {
@@ -560,6 +575,7 @@ pub(crate) mod rig {
             self.frame(vec![ev(true), ev(false)]);
             self.h.modifiers = Modifiers::NONE;
             self.frame(vec![]);
+            self.commit();
         }
 
         /// Each region of track `t` as (start bar, end bar).

@@ -3,7 +3,526 @@
 What changed in each Pro Wave release. The release workflow copies the section of the version
 being released into the GitHub Release notes, so keep one `## <version>` heading per release.
 
-## Unreleased
+## 0.5.0
+
+### Mac accessibility and control
+
+- Transport buttons now report their names and toggle states to macOS accessibility tools.
+- The mixer reports levels and pan positions. Accessible sliders support direct values and steps.
+- The Mac app includes the optional `prowavectl` client and MCP server. Control by other
+  programs stays off until you enable it in Help.
+- In Edit > Audio Follows Tempo, choose whether audio keeps its pitch, changes pitch with speed,
+  or stays at its original speed when you change the project tempo.
+
+### 2026-12-03: A click on a Channel Rack drum's name opens its menu; a picked drum plays
+
+Checked by a test: a drum picked for a muted spare channel takes its drum class and is
+unmuted, with its level and pan kept; a channel with a drum class keeps it. Checked in a
+windowless app on a session copy: 13,749 step clicks (every step of every channel of every
+region, on and off) each changed the grid and the notes and went back as they were; a drum
+put on a muted spare channel was silent in a bounce until unmuted. The menu was not seen in
+the app.
+
+- A click on a channel's sample name opened the system's file dialog; the menu of the kits'
+  drums was only on a right-click. A click now opens that menu (Hear, Other Kits, Samples,
+  All Other Samples, Remove Channel); the file dialog is its Open… line.
+- A drum picked there, dropped on the name or opened from a file goes on a muted channel
+  unmuted, and gives a channel with no drum class (FX, Other) its own class. Sessions made
+  with spare channels muted played nothing from a drum put on one of them.
+
+### 2026-12-03: A region moved after a long pattern's load shows its own hits
+
+Checked by a test: three regions of a twelve-bar pattern moved to other bars, one of them a
+few milliseconds off the grid, each show every kick and hat they hold on the step it was
+played on. Not seen in the app: no window was opened.
+
+- A region of a long pattern that was moved or copied after the load (an arrangement that
+  puts the pattern's four-bar blocks on other bars, or a timing nudge of a few milliseconds)
+  was read against the page it then lay on, or the first page: the grid showed its kicks on
+  wrong steps or not at all, while the notes played as they were. Each region is now read
+  against the page most of its notes were played on. A region none of whose notes is a
+  played hit of the pattern is read by where it lies, as before.
+
+### 2026-12-02: A second hit played in a step shows on the Channel Rack as a split step
+
+Checked by a test: two hats in one step of a later region, played 0.06 and 0.18 beat apart,
+both show on the grid on parts of their step and stay where they were played through a
+groove change; two found 0.004 beat apart play once. Not seen in the app: no window was
+opened.
+
+- A loaded pattern's second hit in a step (a 32nd flick of the hats, a flam) played beside the
+  grid: the grid did not show it and the groove could move it. It now goes on the free part of
+  that step nearest where it was played (a 32nd, a triplet or a 64th), so the step shows split
+  with both parts lit, and the groove, swing and velocity amount treat it as a played hit. Its
+  note does not move. Two hits within 10 ms of each other are still one hit found twice and
+  play once, the louder.
+- Only when every part of a step is taken (six hits of one drum in one sixteenth) does a hit
+  still play beside the grid.
+
+### 2026-12-02: While playing, the Channel Rack shows the region being heard
+
+Checked by a test: which region is chosen, stopped and playing, on a region's first beat and
+past the last one. Not seen in the app: no window was opened and nothing was played.
+
+- While the transport plays, the Channel Rack's grid shows the rack track's MIDI region under
+  the playhead, so what is on the grid is what is heard; step clicks go to that region. When
+  stopped, or while the playhead is between regions, it shows the selected region (else the
+  track's first), as before.
+- Not changed: `rack.get`, `rack.hit` and the other control methods still use the selected
+  region.
+
+### 2026-12-02: Every region of a long pattern shows its own hits on the Channel Rack
+
+Checked by tests: a three-region pattern whose pages are played at times of their own shows,
+in each region's grid, every note that region holds, each on the step it was played on; a
+groove change moves none of its played hits on any page; a rack saved before reads as it
+did. Not seen in the app: no window was opened and no long pattern was loaded by hand.
+
+- A pattern longer than the step grid (a whole song's) kept only its first four bars' hits;
+  the grid of every later region matched its notes against those, so hits played at other
+  times were missing from it (bar 37 of one song showed 5 of its 12 kicks). The rack now
+  keeps every page's hits and where the pattern starts, and each region shows its own page.
+- On those regions the groove, swing and retime leave every played hit where it was played,
+  and the velocity amount, step clicks and hit velocities reach them as on the first region.
+- A hit played across a region's edge (a hat pushed ahead of bar 5, a kick late past bar 9)
+  is shown on the step nearest where it was played in the region its note is in. Its note
+  does not move.
+- Not done: the regions are found by where the pattern started. A region moved after the
+  load by a number of steps shows the page it now lines up with (or the first page, off the
+  pattern), not the page it was made with.
+
+### 2026-11-29: A channel's menu lists the same drum from the other kits
+
+Checked by tests: which kits are listed and in what order, that only samples of the channel's
+class are listed, that the search runs off the interface thread from the kept listings, and
+that a swap through `kits.assign` leaves the channel's class, level, pan, mute, solo and every
+hit as they were and is one Undo step. The menu itself was not opened in the app (nothing of
+it was seen or clicked), and no swap was listened to.
+
+- Channel Rack, the menu of a channel's sample (right-click its name): Other Kits, with the
+  channel's drum class beside it, lists the other kits that have samples of that class, a kit
+  a line with the number of them, and under each kit those samples. A clap channel lists
+  claps, a kick channel kicks. Picking one puts it on that channel and plays it; the
+  channel's class, level, pan, mute, solo and hits stay. One Undo step.
+- The kits listed: the kits in the same folder as the rack's kit when they are at most 24,
+  then the kit list's kits in its order when the list is set and on; without a list the
+  favourites, the kits `BEST.md` ranks and every other kit of the library. Never the rack's
+  own kit, and at most 400 kits. A kit whose files the library has not read yet is not
+  listed until it has.
+- Control: `kits.samples_of_class` (a `class`, or a `channel` for its class) answers the same
+  kits and samples; a file of it goes to `kits.assign` with the channel.
+- Not done: a rack that does not know its kit's library folder and plays copies in
+  `kit-library/local/` (one loaded by `kits.load` from a network share) is not matched to
+  the library's kit, so its own kit can be listed and the kits beside it are not put first.
+
+### 2026-11-29: A pattern that brings its tempo stretches the audio to it, and asks how
+
+Checked by tests on recordings with a click on every beat (the clicks stay on their beats
+within 2 ms at the new tempo, 5 ms after a second tempo change with Tempo Only). The
+question's window was not opened in the app, and the result was not listened to.
+
+- Channel Rack, Pattern menu with Song BPM: when the pattern changes the project's tempo and
+  the project has audio that does not follow the tempo, the app asks how the audio should
+  follow it. Varispeed: speed and pitch change together (Flex mode Speed). Tempo Only: the
+  speed changes and the pitch stays (Flex mode Polyphonic). Closed without an answer, the
+  audio stays as it is, as before.
+- The audio regions become Follow Tempo regions: every moment stays on the bar and beat it
+  was on, and later tempo changes are followed too. Regions that follow the tempo already,
+  or have Flex markers of their own, are left as they are. A recording shorter than two
+  beats is left as it is.
+- Control: `rack.pattern_load` takes `audio` (leave, the default; varispeed; tempo_only) and
+  never asks. The window's question is `stretch_audio` in `ui.dialog`.
+- Control: `tempo.stretch_audio` (from_bpm, mode) stretches audio left behind by an earlier
+  tempo change from the tempo it was placed at.
+
+### 2026-11-29: A kit loaded onto a pattern goes on by drum type, and a pattern starts on a bar line
+
+Checked by tests; not listened to.
+
+- A kit loaded onto a Channel Rack that has hits no longer goes on by position (sample 1 on
+  channel 1, whatever drum it is). The channels keep their order and drum types, each takes
+  the kit's first sample of its type, a channel whose type the kit has no sample of keeps its
+  sound, and the kit's other samples go on new channels. A rack with no hits takes a kit as
+  before.
+- A pattern loaded into a rack region that starts between two bar lines moves the region to
+  the nearest bar line first. Before, the pattern (and its 808 line) started wherever the
+  region was.
+
+### 2026-11-28: The Bounce file panel opens on the last bounce's name and folder
+
+Checked by tests of the choice of name and folder and of the project file; the file panel
+itself was not opened, so what it shows, and its question before replacing a file, were not
+seen in the app.
+
+- File > Bounce > Project or Section and File > Export > All Tracks as Audio Files open their
+  file panel with the name and in the folder of the project's last bounce. Both are kept in
+  the project file, so they are there after the project is saved and opened again. A bounce
+  alone does not make the project ask to be saved: quit without saving and that bounce's
+  name is not kept.
+- A project that was never bounced proposes its own name, as before, in the folder of the
+  last bounce of any project (kept in `last-bounce-folder` in the settings folder). Before,
+  it was the folder of the project's file; that is still used when no bounce is remembered.
+- A remembered folder that is gone is passed over without a message: the next one in that
+  order is used.
+- The file panel still asks before it replaces a file. What is bounced is unchanged. Bounces
+  started through `export.bounce` are not remembered, and Bounce in Place is as it was.
+
+### 2026-11-28: No hole in audio regions at a cycle wrap, and "disk too slow" only for a slow disk
+
+Checked by tests that play ten audio tracks of three regions each (44.1 kHz stereo WAV files)
+through the real disk thread, the callback called 512 frames at a time at the pace of a sound
+card. Measured before, in a release build: every cycle wrap left a hole of about 340 frames
+(8 ms) in every region under the playhead and added one to the "disk too slow" count for
+each of them (10 a wrap here); a locate while playing left 512 frames and added 10. After: no
+missing frame and no count at a wrap, and the frames after it are the file's, frame for
+frame. Not yet heard in the app, and not measured with MP3 or other decoded files, at other
+buffer sizes, or on a slow or busy disk.
+
+- A cycle wrap no longer leaves a hole in audio regions. What each region plays at the cycle
+  start (the first 8192 frames) is read ahead of time and kept, so it is there at the wrap;
+  the disk thread goes on from after it. Play from the cycle start has no hole either, even
+  when the playhead is moved there in the same moment. A wrap that comes within a few
+  milliseconds of the cycle being set or moved can still have the old short hole.
+- The status line's "disk too slow" count no longer rises when the playhead jumps. The short
+  hole while the disk thread reads the new place (a locate while playing, or Play in the
+  same moment as a locate away from the cycle start: about one buffer, 512 frames in the
+  test) is still there; it is counted apart (`Shared::jump_gaps`, shown nowhere yet). A
+  region still silent half a second after a jump counts as a slow disk again.
+- Play after the playhead was moved while the song stood still had no hole before and has
+  none now (measured with Play 24 ms after the locate).
+- A locate, a wrap or a tempo change no longer makes the disk thread read again the regions
+  the playhead has not reached or is past, and a change to the tempo map or the cycle that
+  leaves a playing region where it is no longer interrupts it.
+
+### 2026-11-28: Channel Rack drums are monophonic
+
+Checked by a test of the rack on made-up samples; not yet heard in the app.
+
+- A new hit on a Channel Rack channel cuts the hit of that channel that still sounds, over
+  12 ms, and the hits of the other channels of the same drum type (a second kick cuts the
+  first; a closed hi-hat cuts the open one). Before, every hit rang to its end over the next.
+  Perc, FX, loops and unclassified samples cut only themselves.
+
+### 2026-11-28: Flex Time no longer clicks at its markers, and Polyphonic stretches in one pass
+
+Checked by tests on made-up signals (no click at a marker, hits on time through a speed
+change, pitch kept); not yet heard in the app.
+
+- Stretched audio (Flex Time, Fit to Grid, regions that follow the tempo) clicked at every
+  Flex marker: the first samples of each stretched piece were silenced. Each piece now starts
+  whole and the end of one fades into the start of the next over 3 ms.
+- Polyphonic mode stretches the whole recording in one pass of Signalsmith Stretch, its speed
+  following the markers, instead of piece by piece: no joins, and better tone on voices and
+  chords. Before, only a single even stretch used it.
+- Stretched sound kept from before is made again the first time a project opens.
+
+### 2026-11-28: Plug-in windows open over a full-screen main window
+
+Compiled and linted; not checked in the running app (no app was opened).
+
+- macOS: while the main window fills the screen, a plug-in window opens over it in the same
+  space instead of in a full screen of its own. Its green button then zooms it; with the main
+  window out of full screen the green button fills the screen as before.
+
+### 2026-11-27: The Stereo Out plays on the output device's stereo pair, not always on outputs 1 and 2
+
+Checked by tests of the channel choice and of the audio callback on made-up buffers (no app
+was opened and no device was touched); not yet heard on an interface.
+
+- macOS: the Stereo Out plays on the two outputs the system has for the device's stereo
+  (Audio MIDI Setup > Configure Speakers, the pair system sound uses). On an interface whose
+  monitor path listens to outputs 13 and 14 the mix is on 13 and 14, with no virtual device to
+  move it there. Every other output of the device is silent, as before.
+- A device that names no pair, or a pair it does not have (a number below 1 or above its
+  outputs, or the same number twice), plays on outputs 1 and 2 as before. So does a device
+  with one output.
+- The file `audio-output-pair` in the settings folder, when it holds two numbers (`13 14`,
+  left then right), is used instead of the system's pair on every device that has both
+  outputs. There is no menu for it.
+- When the input is another device than the output, the pair is the output device's.
+- Project Settings > Audio shows the outputs after the device's name ("Audio Interface (Output
+  13-14)"), and the log line of the opened device names them.
+- Limits: the pair is read when the device is opened (at start, and when another output or
+  input device is chosen); a change in Audio MIDI Setup while Pro Wave runs is not followed
+  until then. The file is read at start and when another output device is chosen. Only the
+  first 64 outputs of a device can be the pair. Windows and Linux play on the first two
+  channels, as before.
+
+### 2026-11-27: A debug log, Help > Show Log in Finder and Copy Diagnostics, `debug.log` and `debug.info`
+
+Checked by tests (the lines' format, the turning over of the file, the filters, the control
+methods; no app was opened); the log of a real session has not been read yet, so which lines
+a real device, MIDI port or plug-in gives is not confirmed.
+
+- The app writes what it does to `~/Library/Logs/Pro Wave/prowave.log` (Windows and Linux:
+  `logs` in the settings folder): one line an event, with the time on this computer's clock to
+  the millisecond, the level (INFO, WARN, ERROR), the area (app, audio, midi, plugin, project,
+  bounce, record, control) and the message. At 5 MB the file becomes `prowave.1.log` and a new
+  one begins; three old files are kept. The log stays on this computer: nothing is sent
+  anywhere, and no audio, MIDI notes, plug-in settings or file contents are written.
+- What is written. App: the start (version, commit, system version), the quit, a panic with
+  its place and backtrace (the crash log has it too), and every text the status line shows.
+  Audio: the device that was opened (name, uids, sample rate, buffer, inputs and outputs), a
+  device that could not be opened and what was used instead, a change of device, the devices
+  the system has at the start and each one that goes or comes afterwards, the RECORD / MIX
+  mode, and dropouts (overloads, the device's xruns, late disk reads, late playback threads),
+  once a second at most with their counts. MIDI: the ports at the start, each input or output
+  port that comes or goes, and the first data from each input port after it is opened. Plug-ins:
+  how many there are at the start, the VST3 scan, each Audio Unit or VST3 that is opened (name,
+  id, slot, track, time taken) or could not be, settings that could not be restored, an
+  instance that is closed, its window opened and closed, a plug-in quarantined. Project: a new
+  or opened project, Open, Save, Save A Copy (file, size, time taken, result), a recovery copy
+  written, opened or discarded, an import. Bounce: the start (range in bars and seconds,
+  whether it is the cycle range, the tracks, the file) and the end (files, length, size, time
+  taken) or why it failed; Bounce in Place the same. Record: Record on and off with the armed
+  tracks, an audio or MIDI take started, and whether it was kept or discarded and why; Capture
+  Recording. Control: each call's method name and whether it worked, and an error's message
+  (never the parameters or the result). Undo and Redo are not written.
+- A line that is the same as the one before it, within a second, is written once; the next
+  line says how often it came again.
+- Help > Show Log in Finder shows the file. Help > Copy Diagnostics puts a report on the
+  clipboard: version and commit, the system's version, the audio device and its settings, the
+  MIDI ports, the plug-in counts, the project's file, and the log's last 200 events.
+- Control interface: `debug.log` gives the last events (`lines`, and optionally only one
+  `area`, or only a `level` and above); `debug.info` gives the facts of Copy Diagnostics as
+  JSON.
+- The audio thread writes nothing: it counts in atomics, as before, and the interface thread
+  writes the line.
+- Limits: a device that goes is seen by a look at the system's device list every two seconds,
+  so its line can be up to two seconds late, and the line names the device, not whether Pro
+  Wave was playing on it (compare its uid with the "device opened" line). Dropouts and the
+  status line are written when the window next draws a frame. A plug-in that crashes the
+  program on removal leaves "instance closed" as its last line only if the crash came after
+  that line; a crash inside the plug-in's own code that is not a Rust panic leaves no panic
+  line (macOS writes its own crash report). The app run with `--control-headless`, the VST3
+  scan helpers and the measuring runs write no log file. Two copies of the app running at once
+  write to the same file.
+
+### 2026-11-27: Tracks in Place bounces the cycle range while Cycle is on
+
+Checked by tests that run the bounce without a window or a sound card (no app was opened);
+not yet tried by hand.
+
+- File > Bounce > Tracks in Place (Control-Command-B) with Cycle on bounces the cycle range
+  only: the file runs from the left locator to the right one, and the new region starts at
+  the left locator. It is the rule Bounce > Project or Section, Export > All Tracks as Audio
+  Files and `export.bounce` already had. With Cycle off the whole track is bounced, as before.
+- The tail is as before: with Tail on the file goes on after the right locator while the
+  effects still ring (above -80 dB, 20 seconds at most); with Tail off it ends on the locator.
+- Source: Mute, with Cycle on, does not mute the track (that would silence what is outside
+  the range, which is not in the file). The track's regions are cut at the two locators and
+  the pieces inside the range are muted; the track plays on. A region that cannot be cut
+  there and reaches out of the range (a take folder, a Pattern or Drummer region, reversed
+  audio, a region that loops) is left playing, so it is heard together with the bounce.
+- A track with no region in the cycle range is not bounced ("Bounce failed: the track has no
+  region in the cycle range").
+- Regions in Place, Join and Convert Regions to New Audio Files do not look at the cycle:
+  they are bounded by their regions.
+- Limits: the dialog does not show the range. The bounce starts playing at the left locator,
+  as Play does from there: an effect's delay is compensated, but a reverb or delay holds
+  nothing of what came before the locator, a note that began before it is not played, and an
+  audio region the locator cuts through starts at full level without a fade.
+
+### 2026-11-27: Several channel strips are selected in the Mixer and their faders move together
+
+Checked by tests that click and drag in the Mixer without a window (no app was opened); not
+yet tried by hand.
+
+- A click on a channel strip's name or face in the Mixer selects it alone, Command-click adds
+  it or takes it out, and Shift-click selects the strips from the last one clicked to this one
+  (only the strips the filter buttons show). Every selected strip has the orange top edge and
+  the selected name plate. It is the Tracks area's selection of several tracks, so the two
+  always agree; a click in the Mixer leaves the selected regions as they are.
+- Dragging the fader of a selected strip moves the fader of every selected strip by the same
+  amount in dB, so they keep their distances. A strip that reaches an end of its scale (-60 or
+  +6 dB) waits there and is back at its distance when the fader comes back in the same drag.
+  The fader of a strip that is not selected moves alone. A double-click (0 dB) on a selected
+  strip's fader moves the others by what that strip moved. The whole drag is one Undo step.
+- M and S on a selected strip mute or solo every selected strip.
+- The faders of a mix group with Volume keep their distances the same way now (before, a
+  strip that reached an end of its scale lost its distance for good).
+- The strip of the selected track in the Inspector moves the selected strips too.
+- Not done: pan and the sends are not linked by the selection, and with Sends on Faders a
+  fader moves its own strip's send only. `track.set` of the control interface sets one
+  track, as before.
+
+### 2026-11-27: Plug-ins are dragged between slots and channel strips in the Mixer
+
+Checked by tests with stand-in plug-ins (no app was opened); not yet tried in the app with
+real Audio Units or VST3s.
+
+- A plug-in in an Audio FX slot is dragged to another slot, on its own channel strip or on
+  another one (the Stereo Out too, and the Inspector's strips): it moves there. With Option
+  held when it is let go, a copy is put there and the plug-in stays where it is. Let go on
+  the upper half of a plug-in it goes in front of it, on the lower half after it (an orange
+  line between the slots shows where); on the empty slot, or under it, after the last (the
+  empty slot is ringed). The slot follows the pointer, with a plus while Option is held. Esc
+  gives the drag up. A click still opens the slot's menu.
+- It arrives with its settings as they are when it is let go: they are read from the running
+  plug-in at that moment, so what was changed in its window since the project last read it
+  comes along. Bypass comes along too.
+- Its side-chain source comes along, unless the strip it lands on is that source or the
+  Stereo Out; then it has none.
+- A moved plug-in takes its automation along, and the automation of the plug-ins around it
+  on both strips stays with them. A copy has no automation.
+- The whole drag is one Undo step.
+- A moved plug-in's instance is closed and a new one opened on the strip it lands on (the
+  engine holds a strip's plug-ins as one set). Its window is closed first, as when a plug-in
+  is removed, and opens again on the new instance.
+- The control interface has both as `plugin.move` and `plugin.copy`.
+- Not done: instruments are not dragged, and the built-in effects an older project has
+  (they are ordered by Move Up and Move Down, as before). A VCA strip takes no plug-ins.
+
+### 2026-11-27: Side chain for Audio Unit effects
+
+Checked by tests (no app was opened); not yet heard in the app.
+
+- An Audio Unit effect that has a side-chain input (FabFilter Pro-C 2, RoughRider 3, …) gets
+  a Side Chain menu in its unit's header, between Compare and View: the track whose sound its
+  side-chain input hears, or Off. A compressor on the bass set to the kick ducks to the kick.
+  The control interface has it as `plugin.sidechain`. Most plug-ins also need their own
+  external side-chain switch turned on.
+- The source's sound is taken after its effects and before its fader, so its level and pan do
+  not change what the effect hears; Mute and Solo do. A source is another track or an Aux
+  strip. Up to two effects of one strip can each have a source.
+- The feed is brought in time with the track's own sound by the delay compensation: a track
+  whose sound gets to its effects before the source's sound is ready waits for it, and the
+  other strips wait with it. The bounce has the same timing.
+- The side-chain input is connected only while a source is chosen, so a plug-in that listens
+  to a connected side chain by itself behaves as before without one.
+- Not done: VST3 effects (no menu), the built-in compressor, and the Stereo Out's plug-ins.
+  Two timing limits: while the source track is live (the selected instrument track,
+  record-enabled or monitoring) its feed comes late by the delay of the keyed track's
+  effects, about one process buffer; and a feed from an Aux strip to a plain track comes late
+  by the delay compensation of the strips.
+- The project file keeps the choice: `sidechain` on the effect names the `key_id` of the
+  source track. Older versions of the app ignore both.
+
+### 2026-11-27: Removing a plug-in whose window is open no longer crashes
+
+Checked by tests of the order only (no app was opened, and no plug-in window).
+
+- Taking a plug-in off a track, putting another one on the same track, bypassing one, or
+  deleting or moving a track, while the window of a plug-in on that track was open, could end
+  the program a moment later (seen with Sugar Bytes Effectrix, twice on 2026-11-27). macOS
+  frees a closed window later, and the plug-in's view was still in it: the view was then told
+  it had left its window after its plug-in was gone. The view is now taken out of the window
+  when the window is closed, which is before the engine is told to replace the plug-in; at
+  quit the windows are closed before the engine frees the plug-ins.
+
+### 2026-11-27: Outputs and sends follow their Aux strips when the track list changes
+
+Checked by tests on a project with three Aux strips, in the project and in the routes the
+engine is given (no app was opened).
+
+- A bus is the n-th Aux strip in the track list, and outputs and sends hold bus numbers.
+  Dragging Aux strips into another order (new the same day), `track.move` on an Aux strip,
+  deleting an Aux strip that is not the last one, and a new or duplicated Aux strip put
+  between others changed which strip the same numbers reached: tracks played into, and sent
+  to, the wrong Aux strips. Now every output and send keeps reaching the strip it reached
+  before. What played into a deleted Aux strip goes to Stereo Out, and the sends to it are
+  taken away with their automation.
+
+### 2026-11-27: An armed track's record key shows a red dot
+
+Checked by a test that draws the Tracks area in both looks and reads the pixels (no app was
+opened).
+
+- The R key on a track header, when the track is armed, shows a solid red dot in its centre
+  in place of the letter and the small LED, as a hardware record button does; a track that is
+  not armed keeps the plain key with its letter and no red. Before, the two differed only by
+  the small LED. The red is a colour of its own (`theme::RECORD`), used for nothing else.
+
+### 2026-11-27: Tracks are reordered by dragging their headers
+
+Checked by tests that feed the Tracks area pointer events (no app was opened).
+
+- Dragging a track header up or down in the Tracks area moves the track in the list, as in
+  Logic Pro: a line between the headers shows where it will land, letting go puts it there
+  (one Undo step), and Escape, or letting go where it was, leaves the list as it is. A click
+  still selects the track. Folder and VCA tracks are not picked up, nor is any track while the
+  project has track stacks or while recording; `track.move` of the control interface runs the
+  same code.
+
+### 2026-11-27: MIDI routing: every input at once, a MIDI input per track, several outputs, nothing played is lost
+
+Checked by tests with named stand-in ports and raw MIDI bytes; no app was opened and no real
+device was played.
+
+- Pro Wave listens to every MIDI input port at once (before: one port, the first, so a second
+  keyboard such as an OP-1 next to an A49 sent nothing). Devices plugged in or pulled out
+  while the app runs are picked up. The system's Through port and the port MIDI Time Code
+  comes from are left alone, as before.
+- Each instrument and External MIDI track has a MIDI input (Track inspector: MIDI In Port and
+  MIDI In Channel): All, or one device by name, and All channels or one. A track that names a
+  device plays from it whether or not it is selected, so two keyboards play two instruments at
+  once, and two devices on the same channel play different tracks. What no track takes goes to
+  the selected track and the record-enabled instrument tracks, as in Logic. A message reaches a
+  track once, and a key goes up on the track it went down on. A device that is not connected
+  reads "offline", stays in the project and is heard again when it is plugged in.
+- An External MIDI track can send to several destinations, each a port and a channel (the
+  inspector's further MIDI Out Port and Channel rows): two devices on one channel, or one
+  track layering devices. Projects with one port and channel play as before.
+- MIDI is recorded on the tracks that sound it. Before, a record-enabled track was recorded on
+  while the selected one was heard; now the selected track and every record-enabled MIDI
+  track both sound and record, and a track that listens to a device records what that device
+  plays. With an audio track selected and nothing record-enabled, Record no longer makes a
+  region on the first instrument (nothing sounded there).
+- Record > Record MIDI While Playing (new, on unless turned off): what is played while the song
+  plays becomes a region on the track it sounds on without Record, placed and cycled into
+  takes as a recording is. Outside a cycle, five seconds with no key down end the region.
+  Audio is never recorded this way.
+- Capture Recording keeps the last performances, not one: what is played with the song
+  stopped is kept with its real timing and placed at the playhead; starting the song, a cycle
+  jump and selecting another track no longer throw a performance away. Asked again, Capture
+  Recording brings back the one before (nine at most), each on the track it sounded on.
+- Control interface: `midi.inputs`, `midi.outputs`, `track.midi`, `track.set_midi_input` and
+  `track.set_midi_outputs`; `track.get` gives `midi_input` and `midi_outputs`.
+- The project file keeps the new settings in `midi_in_port`, `midi_in_channel` and `midi_outs`
+  of a track, written only when set. Older versions of Pro Wave ignore them.
+
+### 2026-11-27: No MIDI region lies on top of another
+
+Checked by tests (no app was opened).
+
+- MIDI regions on one track never overlap, whatever is done: dragging, Option-dragging,
+  pasting, Repeat, resizing, the Pencil, Nudge, the Shuffle commands, the Channel Rack, a
+  recording and every `region.*` method of the control interface. One file enforces it
+  (`midi_overlap.rs`), and every edit passes through it when it becomes an Undo step, so one
+  Undo brings back everything an edit changed. Audio regions overlap and crossfade as before.
+- An edit: the region just placed wins (Logic's No Overlap). A MIDI region under it is
+  shortened to end where the placed one starts, shortened to start where it ends, cut in two
+  when the placed one lies inside it, or removed when it is covered. Its notes in the part
+  cut away go with it, and a note that sounds into the cut ends there. This holds in every
+  Drag mode; in No Overlap the earlier of the two regions is still shortened first.
+- Loops: a region's loop stops where the next MIDI region of its track begins. Dragging the
+  loop handle stops there, and a region put inside a loop cuts the loop at its start. No
+  note is lost.
+- Recording and Capture Recording over MIDI regions: nothing is deleted. The recording and
+  the regions it overlaps become one region with the notes of all, each where it was
+  (Logic's Merge). Over a take folder the recording becomes one more take, played where it
+  was recorded; a cycle recording's take folder takes the region under it in as a take, played
+  where the cycle did not reach. A Pattern or Drummer region recorded over becomes an ordinary
+  MIDI region with its notes.
+- Take folders, Pattern and Drummer regions are never cut: a region dropped, pasted or made on
+  one goes to the next free place after it, and a region lengthened into one ends where it
+  begins.
+- A project saved with overlapping MIDI regions: on opening, loops are shortened to the next
+  region and overlapping regions are merged with every note kept; the status line says how
+  many. The file is not changed until the project is saved.
+- Join and Pack Take Folder take in a MIDI region that lay between the selected ones (its
+  notes kept) instead of covering it.
+- Control interface: `region.create`, `region.move`, `region.copy`, `region.resize`,
+  `region.loop`, `region.set`, `region.notes.set` and `region.notes.add` answer with
+  `overlaps`: what was trimmed, split, removed, merged, moved or had its loop cut, with the
+  ids the regions have now. `region.join` answers with `also_merged`.
+
+### 2026-11-26: Projects open from the Finder
+
+- Double-clicking a `.prowave` file in the Finder, `open song.prowave`, Open With and dropping
+  a project on the Dock icon open it in Pro Wave, whether or not the app is running (before,
+  macOS said the app "cannot open files of this type"). The app declares the Pro Wave Project
+  document type, and with unsaved changes it asks first, as File > Open does.
 
 ## 0.4.0
 

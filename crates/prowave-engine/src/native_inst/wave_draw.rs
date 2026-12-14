@@ -87,7 +87,7 @@ pub fn params() -> &'static [NativeParam] {
             NativeParam::knob("Sustain", 0, 100, 80, "%"),
             NativeParam::knob("Release", 0, 5000, 100, "ms"),
             NativeParam::knob("Voices", 1, MAX_VOICES as i32, MAX_VOICES as i32, ""),
-            NativeParam::knob("Level", -48, 12, -6, "dB"),
+            NativeParam::knob("Level", -48, 12, -9, "dB"),
         ];
         for (i, name) in names.iter().enumerate() {
             out.push(NativeParam::knob(
@@ -310,6 +310,7 @@ mod tests {
     #[test]
     fn the_drawn_points_are_what_sounds() {
         let mut values: Vec<f32> = params().iter().map(|p| p.default).collect();
+        values[LEVEL] = -6.0;
         values[SUSTAIN] = 100.0;
         values[ATTACK] = 0.0;
         for i in 0..POINTS {

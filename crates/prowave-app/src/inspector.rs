@@ -308,6 +308,150 @@ fn drag_value(
     None
 }
 
+/// The MIDI input of a track (see `midi_routing.rs`): the device it listens to (All, or one
+/// input port by name; one that is not connected is marked offline and kept) and the channel
+/// (All, or 1-16). Returns the next row's top.
+fn midi_in_rows(
+    ui: &Ui,
+    g: &Painter,
+    p: &mut Project,
+    ti: usize,
+    (left, vx, vw): (f32, f32, f32),
+    mut y: f32,
+) -> f32 {
+    label(g, left, y, tr("MIDI In Port:"), true);
+    let current = p.tracks[ti].midi_io.in_port.clone();
+    let shown = match &current {
+        None => tr("All").to_string(),
+        Some(name) if crate::midi_in::open_ports().contains(name) => name.clone(),
+        Some(name) => format!("{name} · {}", tr("offline")),
+    };
+    if let Some(resp) = popup(ui, g, field_rect(vx, y, vw), "midi_in_port", &shown, true) {
+        egui::Popup::menu(&resp).show(|ui| {
+            if ui.selectable_label(current.is_none(), tr("All")).clicked() {
+                p.tracks[ti].midi_io.in_port = None;
+                ui.close();
+            }
+            let mut names = crate::midi_in::ports();
+            if let Some(name) = current.as_ref().filter(|n| !names.contains(n)) {
+                names.push(name.clone());
+            }
+            for name in names {
+                if ui
+                    .selectable_label(current.as_deref() == Some(&name), &name)
+                    .clicked()
+                {
+                    p.tracks[ti].midi_io.in_port = Some(name);
+                    ui.close();
+                }
+            }
+        });
+    }
+    y += ROW_H;
+    label(g, left, y, tr("MIDI In Channel:"), true);
+    let channel = p.tracks[ti].midi_io.in_channel.min(16);
+    if let Some(v) = drag_value(
+        ui,
+        g,
+        field_rect(vx, y, vw),
+        "midi_in_channel",
+        i32::from(channel),
+        (0, 16),
+        0,
+        if channel == 0 {
+            tr("All").to_string()
+        } else {
+            channel.to_string()
+        },
+        true,
+    ) {
+        p.tracks[ti].midi_io.in_channel = v as u8;
+    }
+    y + ROW_H
+}
+
+/// The destinations of an External MIDI track after its first: a port and a channel row
+/// each, and one more port row to add a destination with (No Port takes one away). Returns
+/// the next row's top.
+fn midi_out_rows(
+    ui: &Ui,
+    g: &Painter,
+    p: &mut Project,
+    ti: usize,
+    (left, vx, vw): (f32, f32, f32),
+    mut y: f32,
+) -> f32 {
+    let count = p.tracks[ti].midi_io.outs.len();
+    let room = p.tracks[ti].midi_port.is_some() && count + 1 < crate::midi_routing::MAX_OUTS;
+    let mut remove = None;
+    for i in 0..count + usize::from(room) {
+        let current = p.tracks[ti].midi_io.outs.get(i).map(|d| d.port.clone());
+        label(g, left, y, tr("MIDI Out Port:"), true);
+        let shown = current.clone().unwrap_or_else(|| tr("No Port").to_string());
+        let key = format!("midi_out_port_{i}");
+        if let Some(resp) = popup(ui, g, field_rect(vx, y, vw), &key, &shown, true) {
+            egui::Popup::menu(&resp).show(|ui| {
+                if ui
+                    .selectable_label(current.is_none(), tr("No Port"))
+                    .clicked()
+                {
+                    remove = current.is_some().then_some(i);
+                    ui.close();
+                }
+                for name in crate::midi_out::ports() {
+                    if ui
+                        .selectable_label(current.as_deref() == Some(&name), &name)
+                        .clicked()
+                    {
+                        let channel = p.tracks[ti].midi_channel.clamp(1, 16);
+                        let outs = &mut p.tracks[ti].midi_io.outs;
+                        match outs.get_mut(i) {
+                            Some(dest) => dest.port = name,
+                            None => outs.push(crate::midi_routing::MidiDest {
+                                port: name,
+                                channel,
+                            }),
+                        }
+                        ui.close();
+                    }
+                }
+            });
+        }
+        y += ROW_H;
+        let Some(channel) = p.tracks[ti]
+            .midi_io
+            .outs
+            .get(i)
+            .map(|d| d.channel.clamp(1, 16))
+        else {
+            continue;
+        };
+        if current.is_none() {
+            // Added just now: its channel row comes with the next frame.
+            continue;
+        }
+        label(g, left, y, tr("MIDI Out Channel:"), true);
+        if let Some(v) = drag_value(
+            ui,
+            g,
+            field_rect(vx, y, vw),
+            &format!("midi_out_channel_{i}"),
+            i32::from(channel),
+            (1, 16),
+            1,
+            channel.to_string(),
+            true,
+        ) {
+            p.tracks[ti].midi_io.outs[i].channel = v as u8;
+        }
+        y += ROW_H;
+    }
+    if let Some(i) = remove {
+        p.tracks[ti].midi_io.outs.remove(i);
+    }
+    y
+}
+
 /// Follow Rack (see `rack_follow.rs`): the switch, and while it is on the rack, the class
 /// (Auto shows what it picked) and the groove's velocities. Returns the next row's top.
 #[allow(clippy::too_many_arguments)]
@@ -804,6 +948,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                     p.tracks[ti].midi_channel = v as u8;
                 }
                 y += ROW_H;
+                y = midi_out_rows(ui, &g, p, ti, (left, vx, vw), y);
                 // The sound sent when the track is routed: a program, and a bank (both optional;
                 // the top of each range is Off).
                 label(&g, left, y, tr("MIDI Program:"), true);
@@ -913,6 +1058,9 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                     });
                 }
                 y += ROW_H;
+            }
+            if crate::midi_routing::holds_midi(&p.tracks[ti]) {
+                y = midi_in_rows(ui, &g, p, ti, (left, vx, vw), y);
             }
             label(&g, left, y, tr("Transpose:"), true);
             let r = field_rect(vx, y, vw);
@@ -1041,6 +1189,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
                 *key,
                 p,
                 &mut s.mixer,
+                &mut s.tracks,
                 meters,
                 &r,
                 "inspector",

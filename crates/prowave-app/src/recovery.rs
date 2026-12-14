@@ -425,6 +425,16 @@ pub fn local_time_text(t: SystemTime) -> String {
     text[..text.len() - 3].to_string()
 }
 
+/// `t` as the date and time on this computer's clock, to the millisecond:
+/// `2026-11-10 14:32:07.123` (the debug log's time stamp).
+pub fn local_time_millis_text(t: SystemTime) -> String {
+    let secs = unix_seconds(t);
+    let millis = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_millis());
+    format!("{}.{millis:03}", civil_text(secs + utc_offset(secs)))
+}
+
 /// `t` in UTC, to the second: `2026-11-10 13:32:07 UTC`.
 pub fn utc_time_text(t: SystemTime) -> String {
     format!("{} UTC", civil_text(unix_seconds(t)))

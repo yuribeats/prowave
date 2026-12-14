@@ -141,9 +141,7 @@ pub fn watch(app: &App, core: &mut Core) {
         w.takes = app.ui.audio_rec.regions().collect();
     }
     if midi_rec {
-        if let Some(target) = app.ui.rec.target() {
-            w.takes = vec![target];
-        }
+        w.takes = app.ui.rec.targets().collect();
     }
     let was_recording = w.audio_rec || w.midi_rec;
     let kind = if w.audio_rec { "audio" } else { "midi" };

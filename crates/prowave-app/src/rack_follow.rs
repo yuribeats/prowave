@@ -365,12 +365,15 @@ pub fn hits(p: &Project, rack: usize, st: &RackState, class: DrumClass) -> Vec<H
     // A hit played before the pattern's start sits at the pattern's end (a hat pushed ahead of
     // the one): its step is the next repeat's first.
     let span = st.pattern.steps as f64 * STEP;
+    // Each region sees its own page of a long pattern.
+    let mut st = st.clone();
     let mut out = Vec::new();
     for r in t
         .regions
         .iter()
         .filter(|r| !r.params.mute && !r.is_audio() && r.generated.is_none())
     {
+        st.look_at(p.region_start_beats(r), r);
         for (origin, len) in crate::engine_sync::plays_of(p, r) {
             for n in r.notes.iter().filter(|n| !n.mute) {
                 let Some(c) = n.pitch.checked_sub(RACK_BASE_NOTE).map(usize::from) else {

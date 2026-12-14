@@ -61,6 +61,19 @@ impl RackChannel {
             class,
         }
     }
+
+    /// Gives the channel the sample `path` as a pick in the rack's window does: the drum
+    /// picked is heard. A muted channel is unmuted, and a channel with no drum class (FX or
+    /// Other: a spare channel) takes the sample's class. Its level, pan, solo and hits stay.
+    pub fn put_by_hand(&mut self, path: &std::path::Path) {
+        let fresh = channel_from(path);
+        if matches!(self.class, DrumClass::Fx | DrumClass::Other) {
+            self.class = fresh.class;
+        }
+        self.path = fresh.path;
+        self.name = fresh.name;
+        self.mute = false;
+    }
 }
 
 /// The classes a channel can be given, in the order a menu lists them.
@@ -100,19 +113,27 @@ pub struct PatternHit {
 }
 
 /// How near a note has to be to a played hit's place to be that hit, in quarter notes.
-const PLAYED_NEAR: f32 = 1e-4;
+const PLAYED_NEAR: f64 = 1e-4;
 
 /// The pattern loaded into a rack: its name, how many steps it is, and its hits' velocities.
+/// A pattern longer than the step grid keeps every page's hits (its steps are all of it) and
+/// where its first step is (`origin`): the region of each page shows that page's hits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadedPattern {
     pub name: String,
     pub source: String,
+    /// In Grid mode a fixed cell is a roll anchor, not a recording's played time.
+    pub grid: bool,
     pub steps: usize,
     pub hits: Vec<PatternHit>,
     /// The song's folder it came from (empty: none), and the song's bar (from 1) its first
     /// step is (0: not known): the song's own kit and files line up with it.
     pub dir: String,
     pub bar: usize,
+    /// Where its first step is, in quarter notes from the project's start, when it is longer
+    /// than one region (its later pages are the regions after it). None: a region shows the
+    /// pattern from its own start, repeated.
+    pub origin: Option<f64>,
 }
 
 /// Everything a rack slot keeps: its channels, the kit they were loaded from and the feel.
@@ -131,6 +152,12 @@ pub struct RackState {
     pub velocity_amount: f32,
     /// The pattern loaded last (empty name: none).
     pub pattern: LoadedPattern,
+    /// The step of the pattern the region being worked on starts at (see
+    /// [`RackState::in_region`]; 0: its first). Not saved.
+    pub region_step: usize,
+    /// How far after that step's line the region starts, in quarter notes (a piece cut off a
+    /// region between two steps; 0: on the line). Not saved.
+    pub region_shift: f32,
 }
 
 impl Default for RackState {
@@ -143,6 +170,8 @@ impl Default for RackState {
             velocity: VELOCITY,
             velocity_amount: 1.0,
             pattern: LoadedPattern::default(),
+            region_step: 0,
+            region_shift: 0.0,
         }
     }
 }
@@ -157,6 +186,18 @@ pub fn scaled_velocity(src: u8, base: u8, amount: f32) -> u8 {
 fn unscaled_velocity(vel: u8, base: u8, amount: f32) -> u8 {
     let v = f32::from(base) + (f32::from(vel) - f32::from(base)) / amount.max(0.01);
     v.round().clamp(1.0, 127.0) as u8
+}
+
+/// The offset is stored at single precision, the grid at double precision.
+/// When a triplet's offset exactly cancels its subdivision, adding the two can
+/// put the hit just before the step and wrap a downbeat to the loop's end.
+/// Compare in the stored precision so actual early and late hits stay intact.
+fn played_position(cell: Cell, dev: f32) -> f64 {
+    if dev == -((cell.frac() * rack_groove::STEP) as f32) {
+        cell.step as f64 * rack_groove::STEP
+    } else {
+        cell.straight() + f64::from(dev)
+    }
 }
 
 impl LoadedPattern {
@@ -179,9 +220,15 @@ impl LoadedPattern {
         let mut v = serde_json::json!({
             "name": self.name, "source": self.source, "steps": self.steps, "hits": hits,
         });
+        if self.grid {
+            v["grid"] = true.into();
+        }
         if !self.dir.is_empty() {
             v["dir"] = self.dir.clone().into();
             v["bar"] = self.bar.into();
+        }
+        if let Some(o) = self.origin {
+            v["origin"] = o.into();
         }
         v
     }
@@ -196,7 +243,7 @@ impl LoadedPattern {
                 Some(PatternHit {
                     channel: usize::try_from(n(0)?).ok()?.min(MAX_RACK_CHANNELS),
                     cell: Cell::new(
-                        usize::try_from(n(1)?).ok()?.min(MAX_STEPS),
+                        usize::try_from(n(1)?).ok()?.min(MAX_PATTERN_STEPS),
                         n(2)?.min(8) as u8,
                         n(3)?.clamp(1, 8) as u8,
                     ),
@@ -209,75 +256,238 @@ impl LoadedPattern {
         Self {
             name: v["name"].as_str().unwrap_or_default().to_string(),
             source: v["source"].as_str().unwrap_or_default().to_string(),
-            steps: v["steps"].as_u64().unwrap_or(0).min(MAX_STEPS as u64) as usize,
+            grid: v["grid"].as_bool().unwrap_or(false),
+            steps: v["steps"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(MAX_PATTERN_STEPS as u64) as usize,
             hits,
             dir: v["dir"].as_str().unwrap_or_default().to_string(),
             bar: v["bar"].as_u64().unwrap_or(0) as usize,
+            origin: v["origin"].as_f64().filter(|x| x.is_finite()),
         }
     }
 
-    /// The source's velocity of channel `c`'s hit at `cell` and its base (the pattern repeats
-    /// over a longer region).
-    fn velocity_at(&self, c: usize, cell: Cell) -> Option<(u8, u8)> {
+    /// Repeated bars can have identical notes. Keep a region's source position tied to
+    /// the song and section it came from, even if it is moved onto another rack.
+    fn source_key(&self) -> Option<u64> {
+        use sha2::{Digest, Sha256};
+        if self.dir.is_empty() || self.bar == 0 || self.steps == 0 {
+            return None;
+        }
+        let digest = Sha256::new()
+            .chain_update(self.dir.as_bytes())
+            .chain_update((self.bar as u64).to_le_bytes())
+            .chain_update((self.steps as u64).to_le_bytes())
+            .chain_update([u8::from(self.grid)])
+            .finalize();
+        Some(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+    }
+
+    /// Older projects have no source position. Use the notes and timeline there.
+    fn region_place(&self, start: f64, r: &Region) -> (usize, f32) {
+        if let Some((key, beat)) = r.params.rack_source {
+            if Some(key) == self.source_key()
+                && (0.0..self.steps as f64 * rack_groove::STEP).contains(&beat)
+            {
+                let mut step = ((beat / rack_groove::STEP).round() as usize).min(self.steps - 1);
+                // Rounding forward can hide the last hit of a roll spanning the cut.
+                if beat < step as f64 * rack_groove::STEP
+                    && self.hits.iter().any(|h| {
+                        h.cell.step + 1 == step
+                            && h.played
+                                .is_some_and(|d| h.cell.straight() + f64::from(d) >= beat)
+                    })
+                {
+                    step -= 1;
+                }
+                return (step, (beat - step as f64 * rack_groove::STEP) as f32);
+            }
+        }
+        self.place_of(start, &r.notes)
+    }
+
+    /// The step of the pattern a region starting at `start` (quarter notes from the project's
+    /// start) begins on: its page's first step for a region of a long pattern, else 0.
+    pub fn step_at(&self, start: f64) -> usize {
+        let Some(o) = self.origin else {
+            return 0;
+        };
+        let k = (start - o) / rack_groove::STEP;
+        let r = k.round();
+        if (k - r).abs() < 1e-3 && r >= 0.0 && (r as usize) < self.steps {
+            r as usize
+        } else {
+            0
+        }
+    }
+
+    /// The step of the pattern a region starting at `start` and holding `notes` begins on. A
+    /// region moved or copied after the load (to another bar, or by a few milliseconds) still
+    /// holds its own page's hits: the page most of its notes were played on is its page. The
+    /// page where the region lies wins a tie; a region none of whose notes is a played hit of
+    /// the pattern is read by where it lies.
+    pub fn step_of(&self, start: f64, notes: &[Note]) -> usize {
+        let here = self.step_at(start);
+        if self.grid || self.origin.is_none() || self.steps == 0 {
+            return here;
+        }
+        let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for n in notes {
+            let Some(c) = n.pitch.checked_sub(RACK_BASE_NOTE).map(usize::from) else {
+                continue;
+            };
+            let at = f64::from(n.start);
+            for h in self.hits.iter().filter(|h| h.channel == c) {
+                let Some(dev) = h.played else { continue };
+                let k = (self.wrapped(h.cell, dev) - at) / rack_groove::STEP;
+                let r = k.round();
+                if (k - r).abs() * rack_groove::STEP < PLAYED_NEAR
+                    && r >= 0.0
+                    && (r as usize) < self.steps
+                {
+                    *votes.entry(r as usize).or_default() += 1;
+                }
+            }
+        }
+        let most = votes.values().copied().max().unwrap_or(0);
+        if most == 0 || votes.get(&here) == Some(&most) {
+            return here;
+        }
+        votes
+            .into_iter()
+            .filter(|&(_, n)| n == most)
+            .map(|(k, _)| k)
+            .min()
+            .unwrap_or(here)
+    }
+
+    /// The step of the pattern a region starting at `start` and holding `notes` begins on, and
+    /// how far after that step's line it starts (quarter notes). A piece cut off a region (the
+    /// Scissors, a left edge dragged in) starts where it was cut, which is on no step's line
+    /// when the region lay a little off the grid: its notes are still the pattern's played
+    /// hits, all the same distance from where the steps would put them. That distance is the
+    /// shift; the step is the one most of its notes agree on.
+    pub fn place_of(&self, start: f64, notes: &[Note]) -> (usize, f32) {
+        let here = self.step_of(start, notes);
+        if self.grid || self.origin.is_none() || self.steps == 0 || notes.is_empty() {
+            return (here, 0.0);
+        }
+        // Most notes are played hits as the region is read now: nothing to look for.
+        let step = rack_groove::STEP;
+        let exact = |n: &Note| {
+            n.pitch.checked_sub(RACK_BASE_NOTE).is_some_and(|c| {
+                self.played_cell(usize::from(c), n.start, here, 0.0)
+                    .is_some()
+            })
+        };
+        let as_read = notes.iter().filter(|n| exact(n)).count();
+        if as_read * 2 >= notes.len() {
+            return (here, 0.0);
+        }
+        // Every (note, hit of its channel) pair says "the region starts k steps and e after":
+        // the pairs of the true reading agree, the others scatter.
+        let mut said: Vec<(usize, f64)> = Vec::new();
+        for n in notes {
+            let Some(c) = n.pitch.checked_sub(RACK_BASE_NOTE).map(usize::from) else {
+                continue;
+            };
+            let at = f64::from(n.start);
+            for h in self.hits.iter().filter(|h| h.channel == c) {
+                let Some(dev) = h.played else { continue };
+                let d = self.wrapped(h.cell, dev) - at;
+                let k = (d / step).round();
+                if k >= 0.0 && (k as usize) < self.steps {
+                    said.push((k as usize, d - k * step));
+                }
+            }
+        }
+        said.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let near = 2.0 * PLAYED_NEAR;
+        let (mut best, mut best_n, mut lo) = ((here, 0.0_f64), 0_usize, 0_usize);
+        for hi in 0..said.len() {
+            while said[lo].0 != said[hi].0 || said[hi].1 - said[lo].1 > near {
+                lo += 1;
+            }
+            let n = hi - lo + 1;
+            if n > best_n {
+                let mean = said[lo..=hi].iter().map(|x| x.1).sum::<f64>() / n as f64;
+                (best, best_n) = ((said[hi].0, mean), n);
+            }
+        }
+        // Fewer than half of the notes agreeing is chance, not a cut piece.
+        if best_n * 2 < notes.len() || best_n < 2 || best_n <= as_read {
+            return (here, 0.0);
+        }
+        (best.0, best.1 as f32)
+    }
+
+    /// Cell `cell` of a region whose first step is the pattern's step `from`, as the pattern's
+    /// own cell (the pattern repeats over a longer region) and how many steps that is before it.
+    fn own_cell(&self, cell: Cell, from: usize) -> (Cell, usize) {
+        let step = cell.step + from;
+        let own = step % self.steps;
+        (Cell { step: own, ..cell }, step - own)
+    }
+
+    /// The source's velocity of channel `c`'s hit at `cell` of a region whose first step is the
+    /// pattern's step `from`, and its base (the pattern repeats over a longer region).
+    fn velocity_at(&self, c: usize, cell: Cell, from: usize) -> Option<(u8, u8)> {
         if self.steps == 0 {
             return None;
         }
-        let at = Cell {
-            step: cell.step % self.steps,
-            ..cell
-        };
+        let (at, _) = self.own_cell(cell, from);
         self.hits
             .iter()
             .find(|h| h.channel == c && h.cell == at)
             .map(|h| (h.vel, h.base))
     }
 
-    fn velocity_at_mut(&mut self, c: usize, cell: Cell) -> Option<&mut PatternHit> {
+    fn velocity_at_mut(&mut self, c: usize, cell: Cell, from: usize) -> Option<&mut PatternHit> {
         if self.steps == 0 {
             return None;
         }
-        let at = Cell {
-            step: cell.step % self.steps,
-            ..cell
-        };
+        let (at, _) = self.own_cell(cell, from);
         self.hits
             .iter_mut()
             .find(|h| h.channel == c && h.cell == at)
     }
 
-    /// Where channel `c`'s hit at `cell` was played (the pattern repeats over a longer region),
-    /// in quarter notes from the region's start; None when it is not a played hit.
-    fn played_at(&self, c: usize, cell: Cell) -> Option<f32> {
+    /// Where channel `c`'s hit at `cell` of a region whose first step is the pattern's step
+    /// `from` was played (the pattern repeats over a longer region), in quarter notes from the
+    /// region's start (which is `shift` after that step's line); None when it is not a played
+    /// hit.
+    fn played_at(&self, c: usize, cell: Cell, from: usize, shift: f32) -> Option<f32> {
         if self.steps == 0 {
             return None;
         }
-        let at = Cell {
-            step: cell.step % self.steps,
-            ..cell
-        };
+        let (at, before) = self.own_cell(cell, from);
         let h = self.hits.iter().find(|h| h.channel == c && h.cell == at)?;
-        Some(self.wrapped(h.cell, h.played?) + (cell.straight() - at.straight()) as f32)
+        let place = self.wrapped(h.cell, h.played?) + before as f64 * rack_groove::STEP;
+        Some((place - from as f64 * rack_groove::STEP - f64::from(shift)) as f32)
     }
 
     /// Where a hit at `cell` (within the pattern) played `dev` from it sits in the pattern: a
     /// hit played before the pattern's start (a hat pushed ahead of the one) sits that far
     /// before the pattern's end, so a looped pattern plays it just ahead of its next one.
-    fn wrapped(&self, cell: Cell, dev: f32) -> f32 {
-        let at = cell.straight() as f32 + dev;
+    fn wrapped(&self, cell: Cell, dev: f32) -> f64 {
+        let at = played_position(cell, dev);
         if at < 0.0 {
-            at + self.steps as f32 * STEP
+            at + self.steps as f64 * rack_groove::STEP
         } else {
             at
         }
     }
 
-    /// The played hit of channel `c` whose note starts at `start` (quarter notes from the
-    /// region's start), as its cell in the region.
-    fn played_cell(&self, c: usize, start: f32) -> Option<Cell> {
+    /// The played hit of channel `c` whose note starts at `start` (quarter notes from the start
+    /// of a region whose first step is the pattern's step `from` and that starts `shift` after
+    /// that step's line), as its cell in the region.
+    fn played_cell(&self, c: usize, start: f32, from: usize, shift: f32) -> Option<Cell> {
         if self.steps == 0 {
             return None;
         }
-        let span = self.steps as f32 * STEP;
+        let start = f64::from(start) + from as f64 * rack_groove::STEP + f64::from(shift);
+        let span = self.steps as f64 * rack_groove::STEP;
         let reps = (MAX_STEPS / self.steps).max(1);
         self.hits
             .iter()
@@ -290,16 +500,17 @@ impl LoadedPattern {
                     return None;
                 }
                 let place = at + rep * span;
-                ((place - start).abs() < PLAYED_NEAR).then(|| Cell {
-                    step: h.cell.step + rep as usize * self.steps,
-                    ..h.cell
-                })
+                if (place - start).abs() >= PLAYED_NEAR {
+                    return None;
+                }
+                let step = (h.cell.step + rep as usize * self.steps).checked_sub(from)?;
+                Some(Cell { step, ..h.cell })
             })
     }
 
     /// Whether the pattern has hits with their own played times.
     pub fn is_played(&self) -> bool {
-        self.hits.iter().any(|h| h.played.is_some())
+        !self.grid && self.hits.iter().any(|h| h.played.is_some())
     }
 
     /// Channel `c` is gone: its hits go and the channels after it move up one.
@@ -360,7 +571,27 @@ impl RackState {
                 .filter(|x| x.is_finite())
                 .map_or(1.0, |x| (x as f32).clamp(0.0, 1.0)),
             pattern: LoadedPattern::from_json(&v["pattern"]),
+            region_step: 0,
+            region_shift: 0.0,
         }
+    }
+
+    /// The rack as region `r` of project `p` sees its loaded pattern: a region of a long
+    /// pattern shows its own page's hits.
+    pub fn in_region(mut self, p: &Project, r: &Region) -> Self {
+        self.look_at(p.region_start_beats(r), r);
+        self
+    }
+
+    /// Read the pattern step and the distance from it at this region's left edge.
+    pub fn look_at(&mut self, start: f64, r: &Region) {
+        (self.region_step, self.region_shift) = self.pattern.region_place(start, r);
+    }
+
+    /// The groove repeats each bar. A cut in the middle must keep the swing and
+    /// individual offsets of the original steps, including after moving the piece.
+    fn groove_start(&self) -> f32 {
+        (self.region_step % rack_groove::SLOTS) as f32 * STEP + self.region_shift
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -419,30 +650,41 @@ impl RackState {
     /// where the channel's feel puts it (a step added by hand).
     pub fn place(&self, c: usize, cell: Cell) -> f32 {
         self.pattern
-            .played_at(c, cell)
-            .unwrap_or_else(|| self.feel(c).place(cell))
+            .played_at(c, cell, self.region_step, self.region_shift)
+            .unwrap_or_else(|| {
+                let step = cell.step + self.region_step % rack_groove::SLOTS;
+                self.feel(c).place(Cell { step, ..cell }) - self.groove_start()
+            })
     }
 
     /// The cell of channel `c`'s note starting at `start`: a played hit of the loaded pattern,
     /// else a step of the channel's feel (None: a note moved by hand).
     pub fn cell_at(&self, c: usize, start: f32) -> Option<Cell> {
         self.pattern
-            .played_cell(c, start)
-            .or_else(|| rack_groove::cell_of(start, &self.feel(c)))
+            .played_cell(c, start, self.region_step, self.region_shift)
+            .or_else(|| {
+                let cell = rack_groove::cell_of(start + self.groove_start(), &self.feel(c))?;
+                let step = cell
+                    .step
+                    .checked_sub(self.region_step % rack_groove::SLOTS)?;
+                Some(Cell { step, ..cell })
+            })
     }
 
     /// Whether `n` is a played hit of the loaded pattern (the groove never moves it).
     fn is_played_note(&self, n: &Note) -> bool {
-        n.pitch
-            .checked_sub(RACK_BASE_NOTE)
-            .is_some_and(|c| self.pattern.played_cell(usize::from(c), n.start).is_some())
+        n.pitch.checked_sub(RACK_BASE_NOTE).is_some_and(|c| {
+            self.pattern
+                .played_cell(usize::from(c), n.start, self.region_step, self.region_shift)
+                .is_some()
+        })
     }
 
     /// The velocity a hit of channel `c` at `cell` plays with: the loaded pattern's, scaled by
     /// the velocity amount; None when the pattern has no hit there.
     pub fn pattern_velocity(&self, c: usize, cell: Cell) -> Option<u8> {
         self.pattern
-            .velocity_at(c, cell)
+            .velocity_at(c, cell, self.region_step)
             .map(|(v, base)| scaled_velocity(v, base, self.velocity_amount))
     }
 }
@@ -590,15 +832,31 @@ pub fn encode_kit(channels: &[RackChannel], kit: &str) -> Vec<u8> {
 
 /// What the engine's rack is made from.
 pub fn specs(slot: &PluginSlot) -> Vec<RackChannelSpec> {
-    let channels = decode(&slot.state);
+    let state = RackState::read(&slot.state);
+    let channels = state.channels;
     let soloed = channels.iter().any(|c| c.solo);
+    let channels = channels.into_iter();
     channels
-        .into_iter()
-        .map(|c| RackChannelSpec {
-            mute: c.mute || (soloed && !c.solo),
-            path: c.path,
-            gain_db: c.gain_db,
-            pan: c.pan,
+        .map(|entry| {
+            let c = entry;
+            RackChannelSpec {
+                mute: c.mute || (soloed && !c.solo),
+                path: c.path,
+                gain_db: c.gain_db,
+                pan: c.pan,
+                // The channels of one drum type cut each other (a second kick cuts the first).
+                // An open hi-hat is cut by the closed one; samples of no drum type cut only
+                // themselves.
+                choke: match c.class {
+                    DrumClass::ClosedHat | DrumClass::OpenHat => DrumClass::ClosedHat as u8 + 1,
+                    DrumClass::Perc
+                    | DrumClass::Fx
+                    | DrumClass::Loop
+                    | DrumClass::Other
+                    | DrumClass::SoundFont => 0,
+                    k => k as u8 + 1,
+                },
+            }
         })
         .collect()
 }
@@ -648,6 +906,15 @@ pub fn rack_state(p: &Project, ti: usize) -> Option<RackState> {
         .map(|s| RackState::read(&s.state))
 }
 
+/// The rack of track `ti` as its region `ri` sees it (see [`RackState::in_region`]).
+pub fn rack_state_in(p: &Project, ti: usize, ri: usize) -> Option<RackState> {
+    let st = rack_state(p, ti)?;
+    Some(match p.tracks[ti].regions.get(ri) {
+        Some(r) => st.in_region(p, r),
+        None => st,
+    })
+}
+
 /// Puts `new` in the rack of track `ti` and moves the steps of every plain MIDI region of the
 /// track from where `old` (what the rack held) played them to where `new` plays them. Returns
 /// how many notes moved; false-y when the track has no rack.
@@ -662,9 +929,21 @@ pub fn commit(p: &mut Project, ti: usize, old: &RackState, new: RackState) -> us
     };
     slot.state = Some(new.bytes());
     let (oc, nc) = (old.classes(), new.classes());
+    // Each region sees the page of a long pattern it holds.
+    let starts: Vec<f64> = p.tracks[ti]
+        .regions
+        .iter()
+        .map(|r| p.region_start_beats(r))
+        .collect();
+    let mut old = old.clone();
+    let mut new = new;
     let mut moved = 0;
     if old.groove != new.groove || oc != nc {
-        for r in p.tracks[ti].regions.iter_mut().filter(|r| is_plain(r)) {
+        for (r, &s) in p.tracks[ti].regions.iter_mut().zip(&starts) {
+            if !is_plain(r) {
+                continue;
+            }
+            old.look_at(s, r);
             // Played hits stay where they were played; only the steps on the groove move.
             let (mut played, mut rest): (Vec<Note>, Vec<Note>) =
                 r.notes.drain(..).partition(|n| old.is_played_note(n));
@@ -675,6 +954,7 @@ pub fn commit(p: &mut Project, ti: usize, old: &RackState, new: RackState) -> us
                 &oc,
                 &new.groove,
                 &nc,
+                old.groove_start(),
             );
             rest.append(&mut played);
             r.notes = rest;
@@ -684,7 +964,11 @@ pub fn commit(p: &mut Project, ti: usize, old: &RackState, new: RackState) -> us
     // The velocity amount (or the velocity it scales toward) changed: the pattern's hits take
     // their velocities from what they were loaded with.
     if old.velocity_amount != new.velocity_amount || old.pattern != new.pattern {
-        for r in p.tracks[ti].regions.iter_mut().filter(|r| is_plain(r)) {
+        for (r, &s) in p.tracks[ti].regions.iter_mut().zip(&starts) {
+            if !is_plain(r) {
+                continue;
+            }
+            new.look_at(s, r);
             revelocity(&mut r.notes, &new);
         }
     }
@@ -760,17 +1044,15 @@ fn groove_velocities(p: &Project, ti: usize, st: &mut RackState) {
     }
     let notes = &p.tracks[ti].regions[ri].notes;
     // Where the steps are now (the feel before this groove).
-    let before = rack_state(p, ti).unwrap_or_default();
+    let before = rack_state_in(p, ti, ri).unwrap_or_default();
+    let from = before.region_step;
     for c in 0..st.channels.len() {
         let class = st.class(c);
         for (cell, vel, _) in hits_of(notes, &before, c, MAX_STEPS) {
             let Some(src) = st.groove.velocity(class, cell.step) else {
                 continue;
             };
-            let at = Cell {
-                step: cell.step % st.pattern.steps,
-                ..cell
-            };
+            let (at, _) = st.pattern.own_cell(cell, from);
             match st
                 .pattern
                 .hits
@@ -804,6 +1086,24 @@ pub fn find_step_region(p: &Project, ti: usize, selected: Option<(usize, usize)>
         }
     }
     t.regions.iter().position(is_plain)
+}
+
+/// While the transport plays, the plain MIDI region of track `ti` the playhead is in (the one
+/// starting last, when regions meet); None when stopped or between regions.
+pub fn playing_region(p: &Project, ti: usize) -> Option<usize> {
+    if !p.playing {
+        return None;
+    }
+    let at = p.position_beats;
+    let t = p.tracks.get(ti)?;
+    t.regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| is_plain(r))
+        .map(|(i, r)| (i, p.region_start_beats(r), p.region_end_beats(r)))
+        .filter(|&(_, a, b)| a <= at && at < b)
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(i, _, _)| i)
 }
 
 /// The region the steps go in: the selected region of the rack's track when it is a plain
@@ -990,7 +1290,7 @@ pub fn set_hit_velocity(
         return None;
     }
     let mut new = state.clone();
-    let hit = new.pattern.velocity_at_mut(c, cell)?;
+    let hit = new.pattern.velocity_at_mut(c, cell, state.region_step)?;
     let src = unscaled_velocity(vel, hit.base, state.velocity_amount);
     if hit.vel == src {
         return None;
@@ -1010,7 +1310,11 @@ fn new_rack_track(p: &mut Project) {
 /// Loads a kit into a rack: channel `k` takes `pads[k]` (`None`: an empty channel), named for
 /// its file, with class `classes[k]` (left out: the class of its file's name); each channel
 /// keeps its level, pan and mute, and the steps stay where they are, so a pattern plays the
-/// new kit (each step moved to its channel's new class's feel). `track`: the rack's track, or
+/// new kit (each step moved to its channel's new class's feel). A rack that has hits keeps
+/// its channels and their classes instead, so every hit goes on playing its own drum: each
+/// channel takes the kit's first sample of its class (a channel whose class the kit has no
+/// sample of keeps its sound), and the kit's other samples go on new channels after them
+/// ([`kit_by_class`]). `track`: the rack's track, or
 /// `None` for a new rack track; with no pads, a new rack track keeps what a new rack holds.
 /// Returns the track.
 pub fn load_kit(
@@ -1049,15 +1353,27 @@ pub fn load_kit(
             if let Some(class) = classes.get(k) {
                 c.class = *class;
             }
-            if let Some(o) = old.channels.get(k) {
-                c.gain_db = o.gain_db;
-                c.pan = o.pan;
-                c.mute = o.mute;
-                c.solo = o.solo;
-            }
             c
         })
         .collect();
+    let top = RACK_BASE_NOTE + MAX_RACK_CHANNELS as u8;
+    let has_hits = p.tracks[ti].regions.iter().any(|r| {
+        r.notes
+            .iter()
+            .any(|n| (RACK_BASE_NOTE..top).contains(&n.pitch))
+    });
+    let channels = if has_hits {
+        kit_by_class(&old.channels, channels)
+    } else {
+        channels
+            .into_iter()
+            .enumerate()
+            .map(|(k, c)| match old.channels.get(k) {
+                Some(o) => with_strip_of(c, o),
+                None => c,
+            })
+            .collect()
+    };
     let new = RackState {
         channels,
         kit: kit.to_string(),
@@ -1066,6 +1382,47 @@ pub fn load_kit(
     };
     commit(p, ti, &old, new);
     ti
+}
+
+/// `c` with the level, pan, mute and solo of the channel `o` it takes the place of.
+fn with_strip_of(mut c: RackChannel, o: &RackChannel) -> RackChannel {
+    c.gain_db = o.gain_db;
+    c.pan = o.pan;
+    c.mute = o.mute;
+    c.solo = o.solo;
+    c
+}
+
+/// A kit put on channels that have hits: the channels `old` stay in their order with their
+/// classes, each with the kit's first sample of its class not taken yet (none: the channel
+/// as it is), then the kit's samples no channel took, up to [`MAX_RACK_CHANNELS`].
+pub fn kit_by_class(old: &[RackChannel], kit: Vec<RackChannel>) -> Vec<RackChannel> {
+    let mut taken = vec![false; kit.len()];
+    let mut out: Vec<RackChannel> = old
+        .iter()
+        .map(|o| {
+            let found = kit
+                .iter()
+                .enumerate()
+                .position(|(j, c)| !taken[j] && !c.path.is_empty() && c.class == o.class);
+            match found {
+                Some(j) => {
+                    taken[j] = true;
+                    with_strip_of(kit[j].clone(), o)
+                }
+                None => o.clone(),
+            }
+        })
+        .collect();
+    for (j, c) in kit.into_iter().enumerate() {
+        if out.len() >= MAX_RACK_CHANNELS {
+            break;
+        }
+        if !taken[j] && !c.path.is_empty() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Names the folder the rack of track `ti` was loaded from (its Samples menus list that
@@ -1176,6 +1533,11 @@ pub struct RackPattern {
     /// [`load_pattern`]).
     pub steps: usize,
     pub hits: Vec<PatternHitOf>,
+    /// Snap after resolving double hits into separate cells. Until then the original
+    /// timing distinguishes a flam from a duplicate detection.
+    pub grid: bool,
+    /// Indices of hits on a subdivision that must not take the lane's swing.
+    pub straight_grid: std::collections::HashSet<usize>,
     /// The tempo it was played at, when known.
     pub bpm: Option<f64>,
     /// Its tempo changes as (quarter notes from its start, bpm), the first at 0 (empty: `bpm`
@@ -1233,6 +1595,16 @@ pub struct PatternLoaded {
     /// The 808 track and the notes put on it, when the pattern has a bass line.
     pub bass_track: Option<usize>,
     pub bass_notes: usize,
+}
+
+/// Every cell of step `k`: the step itself and its parts in 32nds, triplets and 64ths.
+fn step_cells(k: usize) -> Vec<Cell> {
+    let mut v: Vec<Cell> = (1..=rack_groove::MAX_DIV)
+        .flat_map(|div| (0..div).map(move |sub| Cell::new(k, sub, div)))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The channel a pattern's hit of class `c` goes on: the first of that class, else of a class
@@ -1297,15 +1669,32 @@ pub fn load_pattern(
         track: ti,
         ..PatternLoaded::default()
     };
-    // A pattern longer than the step grid: its first MAX_STEPS steps are the loaded pattern
-    // (the grid shows them), the rest go in regions of MAX_STEPS each after it.
+    // A pattern longer than the step grid goes in regions of MAX_STEPS steps one after the
+    // other; the loaded pattern keeps every page's hits, so each region's grid shows its own.
     let total = pat.steps.clamp(1, MAX_PATTERN_STEPS);
     let steps = total.min(MAX_STEPS);
+    let long = total > steps;
+    let pages = total.div_ceil(steps);
+    let span = total as f64 * rack_groove::STEP;
+    let page_beats = steps as f64 * rack_groove::STEP;
+    let page_of = |at: f64| ((at / page_beats).floor().max(0.0) as usize).min(pages - 1);
     let mut hits: Vec<PatternHit> = Vec::new();
-    let mut later: Vec<PatternHit> = Vec::new();
+    // Each channel and cell's hits in `hits`.
+    let mut index: std::collections::HashMap<(usize, Cell), Vec<usize>> =
+        std::collections::HashMap::new();
+    // Second hits played apart from the one in their cell: notes beside the step grid's.
+    let mut extra: Vec<PatternHit> = Vec::new();
     // DOUBLE_S in quarter notes at the pattern's tempo.
     let double_beats = DOUBLE_S * pat.bpm.filter(|b| *b > 0.0).unwrap_or(120.0) / 60.0;
-    for (class, cell, vel, played) in &pat.hits {
+    let mut straight = std::collections::HashSet::new();
+    // Reserve the roll's cells before splitting double hits. Keep the original
+    // order of the hits so a new rack assigns the same channels in both modes.
+    let reserved: std::collections::HashSet<_> = pat
+        .straight_grid
+        .iter()
+        .filter_map(|&i| pat.hits.get(i).map(|h| (h.0, h.1)))
+        .collect();
+    for (hit_index, (class, cell, vel, played)) in pat.hits.iter().enumerate() {
         if cell.step >= total {
             continue;
         }
@@ -1320,65 +1709,174 @@ pub fn load_pattern(
             out.dropped += 1;
             continue;
         };
-        // Long: a hit played outside the first page (before the start, or past its end) is
-        // placed by its time with the later pages'.
-        let page0 = cell.step < steps
-            && (total == steps
-                || played.is_none_or(|d| {
-                    let at = cell.straight() + f64::from(d);
-                    (0.0..steps as f64 * rack_groove::STEP).contains(&at)
-                }));
-        // Two hits in one cell: one hit found twice (within DOUBLE_S of each other) plays
-        // once, the louder at its own time; two hits played apart (a flam, a 32nd) both play,
-        // the second as a note of its own beside the step grid's.
-        let near = |h: &PatternHit| match (h.played, *played) {
-            (Some(a), Some(b)) => f64::from((a - b).abs()) < double_beats,
-            _ => true,
-        };
-        let here = |h: &PatternHit| h.channel == c && h.cell == *cell;
-        let apart =
-            hits.iter().any(|h| here(h) && !near(h)) && !hits.iter().any(|h| here(h) && near(h));
-        let list = if page0 && !apart {
-            &mut hits
-        } else {
-            &mut later
-        };
-        match list.iter_mut().find(|h| here(h) && near(h)) {
-            Some(h) => {
-                if *vel > h.vel {
-                    h.vel = *vel;
-                    h.played = *played;
+        // Long: a hit played on another page than its cell's (across a region's edge, or
+        // before the pattern's start: at its end, as a looped pattern plays it) takes the step
+        // nearest where it was played on that page, so the grid of the region its note is in
+        // shows it. Its note stays exactly where it was played.
+        let (cell, played) = match *played {
+            Some(d) if long && !pat.grid => {
+                let mut at = played_position(*cell, d);
+                if at < 0.0 {
+                    at += span;
+                }
+                let k = page_of(at);
+                if k == cell.step / steps {
+                    (*cell, Some(d))
+                } else {
+                    let last = ((k + 1) * steps).min(total) - 1;
+                    let to = Cell::on(
+                        ((at / rack_groove::STEP).round() as usize).clamp(k * steps, last),
+                    );
+                    (to, Some((at - to.straight()) as f32))
                 }
             }
-            None => list.push(PatternHit {
-                channel: c,
-                cell: *cell,
-                vel: (*vel).clamp(1, 127),
-                base: new.velocity,
-                played: *played,
-            }),
+            p => (*cell, p),
+        };
+        // Two hits in one cell: one hit found twice (within DOUBLE_S of each other) plays
+        // once, the louder at its own time. A second hit played apart from it (a flam, a 32nd
+        // flick) goes on the free split cell of that step nearest where it was played (32nds,
+        // triplets, 64ths), so the grid shows the step split with both parts lit and the groove
+        // knows it was played; only when the step has no free cell left does it play beside the
+        // grid. Its note stays exactly where it was played.
+        // A pickup before beat zero plays at the end of the loop. A hit just
+        // after zero is a different event, even if both round to the downbeat.
+        let same_hit =
+            |a: f64, b: f64| (pat.grid || (a < 0.0) == (b < 0.0)) && (a - b).abs() < double_beats;
+        let near = |h: &PatternHit, played: Option<f32>| match (h.played, played) {
+            (Some(a), Some(b)) => same_hit(played_position(h.cell, a), played_position(cell, b)),
+            _ => true,
+        };
+        let here = index.get(&(c, cell)).map(Vec::as_slice).unwrap_or_default();
+        let apart = here.iter().any(|&i| !near(&hits[i], played))
+            && !here.iter().any(|&i| near(&hits[i], played));
+        // Where it goes: (in `hits` or not, its index there, else its cell and played time).
+        let mut put_cell = cell;
+        let mut put_played = played;
+        let mut to_extra = false;
+        let found: Option<&mut PatternHit> = if !apart {
+            here.iter()
+                .find(|&&i| near(&hits[i], played))
+                .copied()
+                .map(|i| &mut hits[i])
+        } else {
+            // `apart` needs a played time of its own.
+            let at = played_position(cell, played.unwrap_or_default());
+            let cells = step_cells(cell.step);
+            // A hit of the step on another cell played within DOUBLE_S of it: the same hit.
+            let twice = cells
+                .iter()
+                .filter_map(|k| index.get(&(c, *k)))
+                .flatten()
+                .copied()
+                .find(|&i| {
+                    hits[i]
+                        .played
+                        .is_some_and(|d| same_hit(played_position(hits[i].cell, d), at))
+                });
+            match twice {
+                Some(i) => Some(&mut hits[i]),
+                None => {
+                    let free = cells
+                        .iter()
+                        .filter(|k| !index.contains_key(&(c, **k)))
+                        .filter(|k| !reserved.contains(&(*class, **k)))
+                        .min_by(|a, b| {
+                            (a.straight() - at)
+                                .abs()
+                                .total_cmp(&(b.straight() - at).abs())
+                        })
+                        .copied();
+                    match free {
+                        Some(k) => {
+                            put_cell = k;
+                            put_played = Some((at - k.straight()) as f32);
+                            None
+                        }
+                        None => {
+                            to_extra = true;
+                            extra
+                                .iter()
+                                .position(|h| h.channel == c && h.cell == cell && near(h, played))
+                                .map(|i| &mut extra[i])
+                        }
+                    }
+                }
+            }
+        };
+        let fixed = pat.grid && pat.straight_grid.contains(&hit_index);
+        match found {
+            Some(h) => {
+                if *vel > h.vel {
+                    if fixed {
+                        straight.insert((c, h.cell));
+                    } else {
+                        straight.remove(&(c, h.cell));
+                    }
+                    // The louder at its own time, from the cell the hit is on.
+                    let mine = played_position(cell, played.unwrap_or_default());
+                    h.vel = *vel;
+                    h.played = played.map(|_| (mine - h.cell.straight()) as f32);
+                }
+            }
+            None => {
+                let h = PatternHit {
+                    channel: c,
+                    cell: put_cell,
+                    vel: (*vel).clamp(1, 127),
+                    base: new.velocity,
+                    played: put_played,
+                };
+                if to_extra {
+                    extra.push(h);
+                } else {
+                    if fixed {
+                        straight.insert((c, put_cell));
+                    }
+                    index.entry((c, put_cell)).or_default().push(hits.len());
+                    hits.push(h);
+                }
+            }
         }
+    }
+    if pat.grid {
+        for h in &mut hits {
+            // A zero offset pins the note to its exact cell through groove edits and save/load.
+            h.played = straight.contains(&(h.channel, h.cell)).then_some(0.0);
+        }
+        // An overflow hit has no free cell. Keep its own time instead of stacking it.
     }
     hits.sort_by_key(|h| (h.channel, h.cell));
     new.groove = Groove {
         swing_amount: 1.0,
-        offset_amount: 1.0,
+        // The grid uses swing alone. Offsets are still available on the Offset knob.
+        offset_amount: if pat.grid { 0.0 } else { 1.0 },
         ..groove
     };
     new.velocity_amount = 1.0;
-    new.pattern = LoadedPattern {
-        name: pat.name.clone(),
-        source: pat.source.clone(),
-        steps,
-        hits: hits.clone(),
-        dir: pat.dir.clone(),
-        bar: pat.bar,
-    };
     // The region: as long as the pattern's first page, without the rack's notes it had.
     let ri = step_region(p, ti, selected);
     let top = RACK_BASE_NOTE + MAX_RACK_CHANNELS as u8;
+    // A pattern starts on a bar line: a region between two is moved to the nearest one.
+    {
+        let r = &mut p.tracks[ti].regions[ri];
+        let on_bar = r.start_bar.round().max(1.0);
+        if (r.start_bar - on_bar).abs() > 1e-4 {
+            r.start_bar = on_bar;
+        }
+    }
     let start = p.region_start_beats(&p.tracks[ti].regions[ri]);
-    let page_beats = steps as f64 * rack_groove::STEP;
+    new.pattern = LoadedPattern {
+        name: pat.name.clone(),
+        source: pat.source.clone(),
+        grid: pat.grid,
+        steps: total,
+        hits: hits.clone(),
+        dir: pat.dir.clone(),
+        bar: pat.bar,
+        origin: long.then_some(start),
+    };
+    new.region_step = 0;
+    new.region_shift = 0.0;
     {
         let bar0 = p.beats_to_bar(start);
         let end = p.beats_to_bar(start + page_beats);
@@ -1388,16 +1886,9 @@ pub fn load_pattern(
             .retain(|n| !(RACK_BASE_NOTE..top).contains(&n.pitch));
     }
     commit(p, ti, &old, new.clone());
-    let region = &mut p.tracks[ti].regions[ri];
-    for h in &hits {
-        set_hit(region, &new, h.channel, h.cell, true, Some(h.vel));
-    }
     // The later pages: a region each (one there already starting on the page's bar is used,
-    // without the rack's notes it had), every hit at its played place from the pattern's start
-    // in the region its time falls in. Short regions keep each note's place exact (a note's
+    // without the rack's notes it had). Short regions keep each note's place exact (a note's
     // place in a region is an f32).
-    let pages = total.div_ceil(steps);
-    let span = total as f64 * rack_groove::STEP;
     let mut page_region = vec![ri];
     for k in 1..pages {
         let at = start + k as f64 * page_beats;
@@ -1435,41 +1926,68 @@ pub fn load_pattern(
         };
         page_region.push(i);
     }
-    for h in &later {
-        let local = Cell {
-            step: h.cell.step % steps,
-            ..h.cell
-        };
-        let dev = match h.played {
-            Some(d) => f64::from(d),
-            None => f64::from(new.feel(h.channel).place(local)) - local.straight(),
-        };
-        let mut at = h.cell.straight() + dev;
-        if at < 0.0 {
-            // Played before the pattern's start: at its end, as a looped pattern plays it.
-            at += span;
-        }
-        let k = ((at / page_beats).floor().max(0.0) as usize).min(pages - 1);
+    let source = new.pattern.source_key();
+    for (k, &i) in page_region.iter().enumerate() {
+        p.tracks[ti].regions[i].params.rack_source = source.map(|key| (key, k as f64 * page_beats));
+    }
+    // Every hit at its played place from the pattern's start, in the region of the page its
+    // time falls in; a hit with no time of its own where the channel's feel plays its step, in
+    // its step's region.
+    let mut put = |k: usize, at: f64, h: &PatternHit, vel: u8| {
         let len = (STEP / f32::from(h.cell.div.max(1))).max(0.05);
-        let vel = scaled_velocity(h.vel, h.base, new.velocity_amount);
         let pitch = RACK_BASE_NOTE + h.channel as u8;
-        let r = &mut p.tracks[ti].regions[page_region[k]];
-        r.notes.push(rack_note(
+        p.tracks[ti].regions[page_region[k]].notes.push(rack_note(
             (at - k as f64 * page_beats) as f32,
             len,
             pitch,
             vel,
         ));
+    };
+    for h in &hits {
+        let local = Cell {
+            step: h.cell.step % steps,
+            ..h.cell
+        };
+        match h.played {
+            Some(d) => {
+                let at = new.pattern.wrapped(h.cell, d);
+                put(page_of(at), at, h, h.vel);
+            }
+            None => {
+                let k = h.cell.step / steps;
+                let at = k as f64 * page_beats + f64::from(new.feel(h.channel).place(local));
+                put(k, at, h, h.vel);
+            }
+        }
     }
-    for &i in &page_region[1..] {
+    for h in &extra {
+        let local = Cell {
+            step: h.cell.step % steps,
+            ..h.cell
+        };
+        let mut at = match h.played {
+            Some(d) => played_position(h.cell, d),
+            None => {
+                h.cell.straight() + (f64::from(new.feel(h.channel).place(local)) - local.straight())
+            }
+        };
+        if at < 0.0 {
+            // Played before the pattern's start: at its end, as a looped pattern plays it.
+            at += span;
+        }
+        put(
+            page_of(at),
+            at,
+            h,
+            scaled_velocity(h.vel, h.base, new.velocity_amount),
+        );
+    }
+    for &i in &page_region {
         p.tracks[ti].regions[i]
             .notes
             .sort_by(|a, b| a.start.total_cmp(&b.start));
     }
-    p.tracks[ti].regions[ri]
-        .notes
-        .sort_by(|a, b| a.start.total_cmp(&b.start));
-    out.hits = hits.len() + later.len();
+    out.hits = hits.len() + extra.len();
     out.region = ri;
     out.regions = page_region.len();
     if tempo == PatternTempo::Song {
@@ -1645,6 +2163,39 @@ fn kit_samples(dir: &std::path::Path) -> std::sync::Arc<crate::kit_files::Kit> {
         kept.remove(0);
     }
     k
+}
+
+/// One kit's line in a channel's Other Kits menu: the kit's name and how many samples of the
+/// channel's class it has, and under it those samples (`now`: the file the channel plays).
+/// The one picked goes to `picked`.
+fn other_kit_menu(
+    ui: &mut egui::Ui,
+    kit: &crate::kit_swap::ClassKit,
+    now: &str,
+    picked: &mut Option<std::path::PathBuf>,
+) {
+    let title = format!(
+        "{}  ({})",
+        crate::kit_swap::menu_name(&kit.name),
+        kit.samples.len()
+    );
+    ui.menu_button(title, |ui| {
+        let h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical().max_height(420.0).show_rows(
+            ui,
+            h,
+            kit.samples.len(),
+            |ui, range| {
+                for (name, path) in &kit.samples[range] {
+                    let on = path.to_string_lossy() == now;
+                    if ui.selectable_label(on, name).clicked() {
+                        *picked = Some(path.clone());
+                        ui.close();
+                    }
+                }
+            },
+        );
+    });
 }
 
 /// A sample dragged from the Kit Browser.
@@ -2213,11 +2764,16 @@ pub fn show(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) {
                 crate::tracks_area::forget_track_indexes(s);
                 return;
             }
-            let ri = step_region(p, ti, s.tracks.selected);
+            // While playing, the region under the playhead (what is heard is what is shown);
+            // step clicks go to it too.
+            let ri = match playing_region(p, ti) {
+                Some(ri) => ri,
+                None => step_region(p, ti, s.tracks.selected),
+            };
             let len_beats = p.region_len_beats(&p.tracks[ti].regions[ri]);
             let steps =
                 ((len_beats / f64::from(STEP)).round() as usize).clamp(MIN_STEPS, MAX_STEPS);
-            let Some(before) = rack_state(p, ti) else {
+            let Some(before) = rack_state_in(p, ti, ri) else {
                 return;
             };
             let mut state = before.clone();
@@ -2449,23 +3005,60 @@ pub fn show(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) {
                             );
                         }
                         if let Some(drop) = name.dnd_release_payload::<SampleDrag>() {
-                            let fresh = channel_from(&s.kits.localize(&drop.0));
-                            ch.path = fresh.path;
-                            ch.name = fresh.name;
+                            ch.put_by_hand(&s.kits.localize(&drop.0));
                         }
-                        if name.clicked() {
-                            if let Some(path) = pick_samples().first() {
-                                let fresh = channel_from(&s.kits.localize(path));
-                                ch.path = fresh.path;
-                                ch.name = fresh.name;
-                            }
+                        // Its menu, on a click or a right-click: hear it, the same drum from
+                        // the other kits, the kit's samples of its class (and every other
+                        // one), the one before or after it, a file, and Remove Channel.
+                        if name.secondary_clicked() {
+                            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&name));
                         }
-                        // Its menu: hear it, the kit's samples of its class (and every other
-                        // one), the one before or after it, and Remove Channel.
-                        name.context_menu(|ui| {
+                        egui::Popup::menu(&name).show(|ui| {
                             if !ch.path.is_empty() && ui.button(tr("Hear")).clicked() {
                                 s.kits.play_file(std::path::Path::new(&ch.path));
                                 ui.close();
+                            }
+                            // The same drum from the other kits: a kit a line, under it
+                            // its samples of this channel's class.
+                            let mut swap: Option<std::path::PathBuf> = None;
+                            ui.menu_button(
+                                format!("{}  {}", tr("Other Kits"), ch.class.tag()),
+                                |ui| {
+                                    let found = s.kits.class_kits(ch.class, kit_dir.as_deref());
+                                    if s.kits.class_kits_busy() {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(100),
+                                        );
+                                    }
+                                    let Some(kits) = found else {
+                                        ui.weak(tr("Loading…"));
+                                        return;
+                                    };
+                                    if kits.is_empty() {
+                                        ui.weak(tr("None"));
+                                        return;
+                                    }
+                                    let h =
+                                        ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                                    egui::ScrollArea::vertical().max_height(420.0).show_rows(
+                                        ui,
+                                        h,
+                                        kits.len(),
+                                        |ui, range| {
+                                            for i in range {
+                                                let kit = &kits[i];
+                                                ui.push_id(i, |ui| {
+                                                    other_kit_menu(ui, kit, &ch.path, &mut swap);
+                                                });
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                            if let Some(path) = swap {
+                                let path = s.kits.localize(&path);
+                                ch.put_by_hand(&path);
+                                s.kits.play_file(&path);
                             }
                             if let Some(kit) = kit_dir.as_deref().map(kit_samples) {
                                 let mut put: Option<std::path::PathBuf> = None;
@@ -2516,12 +3109,16 @@ pub fn show(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) {
                                     },
                                 );
                                 if let Some(path) = put {
-                                    let fresh = channel_from(&path);
-                                    ch.path = fresh.path;
-                                    ch.name = fresh.name;
+                                    ch.put_by_hand(&path);
                                     s.kits.play_file(&path);
                                 }
                                 ui.separator();
+                            }
+                            if ui.button(tr("Open…")).clicked() {
+                                ui.close();
+                                if let Some(path) = pick_samples().first() {
+                                    ch.put_by_hand(&s.kits.localize(path));
+                                }
                             }
                             if ui.button(tr("Remove Channel")).clicked() {
                                 remove = Some(c);
@@ -2775,7 +3372,7 @@ pub fn show(ui: &mut egui::Ui, p: &mut Project, s: &mut crate::UiState) {
 
 /// Makes the step changes of one frame in region `ri` of the rack on track `ti`.
 fn apply_step_acts(p: &mut Project, ti: usize, ri: usize, acts: Vec<StepAct>) {
-    let Some(mut state) = rack_state(p, ti) else {
+    let Some(mut state) = rack_state_in(p, ti, ri) else {
         return;
     };
     for act in acts {
@@ -2991,6 +3588,112 @@ mod tests {
         let other = p.add_track(TrackKind::Instrument);
         let made = load_kit(&mut p, Some(other), "Kit Three", &two, &[]);
         assert_ne!(made, other);
+    }
+
+    /// A kit put on a rack that has hits: every channel keeps its drum type and takes the
+    /// kit's sample of that type, whatever order the kit's samples come in.
+    #[test]
+    fn a_kit_on_a_rack_with_hits_goes_on_by_drum_type() {
+        let ch = |name: &str, class: DrumClass| RackChannel {
+            path: format!("/k/{name}.wav"),
+            name: name.to_string(),
+            ..RackChannel::empty(class)
+        };
+        let mut old = vec![
+            ch("clap", DrumClass::Clap),
+            ch("hat", DrumClass::ClosedHat),
+            RackChannel::empty(DrumClass::Crash),
+            ch("open", DrumClass::OpenHat),
+        ];
+        old[0].gain_db = -4.0;
+        old[1].mute = true;
+        let kit = vec![
+            ch("K", DrumClass::Kick),
+            ch("H1", DrumClass::ClosedHat),
+            ch("C", DrumClass::Clap),
+            ch("H2", DrumClass::ClosedHat),
+        ];
+        let out = kit_by_class(&old, kit);
+        let names: Vec<&str> = out.iter().map(|c| c.name.as_str()).collect();
+        // The open hat's channel keeps its sound: the kit has no open hat.
+        assert_eq!(names, ["C", "H1", "", "open", "K", "H2"]);
+        let classes: Vec<DrumClass> = out.iter().take(4).map(|c| c.class).collect();
+        assert_eq!(
+            classes,
+            [
+                DrumClass::Clap,
+                DrumClass::ClosedHat,
+                DrumClass::Crash,
+                DrumClass::OpenHat
+            ]
+        );
+        assert_eq!(out[0].gain_db, -4.0);
+        assert!(out[1].mute);
+    }
+
+    /// A pattern loaded into a region between two bar lines starts on the nearest one.
+    #[test]
+    fn a_loaded_pattern_starts_on_a_bar_line() {
+        let mut p = Project::empty();
+        let ti = load_kit(&mut p, None, "", &[], &[]);
+        let ri = step_region(&mut p, ti, None);
+        p.tracks[ti].regions[ri].start_bar = 8.75;
+        let pat = RackPattern {
+            name: "P".into(),
+            steps: 16,
+            hits: vec![(DrumClass::Kick, Cell::on(0), 100, None)],
+            ..RackPattern::default()
+        };
+        let done = load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Session,
+        );
+        assert_eq!(p.tracks[ti].regions[done.region].start_bar, 9.0);
+    }
+
+    /// A drum swapped for another kit's: the channel's sample changes and nothing else of the
+    /// rack does, whatever the new file is called.
+    #[test]
+    fn a_swapped_sample_keeps_the_channels_hits_and_strip() {
+        let mut p = picture_project(5);
+        let ti = p.selected_track;
+        let mut st = rack_state(&p, ti).unwrap();
+        // Channel 5 is the clap (muted in the picture project), with hits on it.
+        assert_eq!(st.channels[4].class, DrumClass::Clap);
+        st.channels[4].gain_db = -7.5;
+        st.channels[4].pan = -0.5;
+        st.channels[4].solo = true;
+        let old = rack_state(&p, ti).unwrap();
+        commit(&mut p, ti, &old, st.clone());
+        let notes = p.tracks[ti].regions[0].notes.clone();
+        let clap_note = RACK_BASE_NOTE + 4;
+        assert!(notes.iter().any(|n| n.pitch == clap_note));
+        // The new file's name says snare: the channel stays a clap all the same.
+        let file = std::path::Path::new("/kits/Other/Snare Clappy 03.wav");
+        assert!(assign_sample(&mut p, ti, 4, file));
+        let now = rack_state(&p, ti).unwrap();
+        assert_eq!(
+            p.tracks[ti].regions[0].notes, notes,
+            "every hit is where it was"
+        );
+        let mut expect = st.clone();
+        expect.channels[4].path = "/kits/Other/Snare Clappy 03.wav".into();
+        expect.channels[4].name = "Snare Clappy 03".into();
+        assert_eq!(now, expect, "only that channel's sample changed");
+        assert_eq!(now.channels[4].class, DrumClass::Clap);
+        assert!(now.channels[4].mute && now.channels[4].solo);
+        // The menu's own way of doing it (the rack's window edits a channel in place): the
+        // same, but the drum picked is heard, so the muted channel is unmuted.
+        let mut ch = st.channels[4].clone();
+        ch.put_by_hand(file);
+        let mut heard = now.channels[4].clone();
+        heard.mute = false;
+        assert_eq!(ch, heard);
     }
 
     #[test]
@@ -3284,13 +3987,15 @@ mod tests {
         assert_eq!(done.regions, 3);
         assert_eq!(done.tempo_changes, 2);
         let st = rack_state(&p, ti).unwrap();
-        assert_eq!(st.pattern.steps, MAX_STEPS);
-        assert_eq!(
-            st.pattern.hits.len(),
-            1,
-            "the first page only: {:?}",
-            st.pattern.hits
-        );
+        // Every page's hits (the flam on a split cell of its step): the hat played before
+        // bar 1 takes the last step of the last page, where its note is.
+        assert_eq!(st.pattern.steps, 9 * 16);
+        assert_eq!(st.pattern.hits.len(), 5, "{:?}", st.pattern.hits);
+        assert!(st
+            .pattern
+            .hits
+            .iter()
+            .any(|h| h.channel == 2 && h.cell == Cell::on(143)));
         // Each note's place from the pattern's start, by the region it is in.
         let mut at: Vec<(f64, u8)> = p.tracks[ti]
             .regions
@@ -3347,6 +4052,575 @@ mod tests {
         );
         assert_eq!((d.regions, d.tempo_changes), (1, 0));
         assert_eq!(p.tempo_at(0.0), 95.0);
+    }
+
+    #[test]
+    fn a_split_downbeat_stays_inside_the_loop_and_the_pickup_still_wraps() {
+        // Three hits in one step, with the downbeat assigned the middle triplet cell.
+        // Its offset is negative one third of a step, stored at single precision.
+        for steps in [32, MAX_STEPS * 2] {
+            let (mut p, ti) = three_channel_rack();
+            let hits = [-0.0378_f64, 0.0, 0.027032]
+                .into_iter()
+                .enumerate()
+                .map(|(i, at)| {
+                    let cell = Cell::new(0, i as u8, 3);
+                    (
+                        DrumClass::Kick,
+                        cell,
+                        100,
+                        Some((at - cell.straight()) as f32),
+                    )
+                })
+                .collect();
+            let pat = RackPattern {
+                steps,
+                hits,
+                ..RackPattern::default()
+            };
+            let result = load_pattern(
+                &mut p,
+                Some(ti),
+                None,
+                &pat,
+                Groove::default(),
+                None,
+                PatternTempo::Session,
+            );
+            assert_eq!(result.hits, 3);
+            let span = steps as f64 * rack_groove::STEP;
+            let mut state = rack_state(&p, ti).unwrap();
+            let mut starts = Vec::new();
+            for region in &p.tracks[ti].regions {
+                let origin = p.region_start_beats(region);
+                let length = p.region_end_beats(region) - origin;
+                state.look_at(origin, region);
+                for n in &region.notes {
+                    assert!(
+                        f64::from(n.start) < length,
+                        "hit outside loop at {}",
+                        n.start
+                    );
+                    let cell = state.cell_at(0, n.start).unwrap();
+                    assert!((state.place(0, cell) - n.start).abs() < 1e-5);
+                    starts.push(origin + f64::from(n.start));
+                }
+            }
+            starts.sort_by(f64::total_cmp);
+            assert_eq!(starts.len(), 3);
+            assert_eq!(starts[0], 0.0);
+            assert!((starts[1] - 0.027032).abs() < 1e-6);
+            assert!((starts[2] - (span - 0.0378)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_second_hit_played_in_a_step_goes_on_a_split_cell_and_stays_where_played() {
+        let (mut p, ti) = three_channel_rack();
+        p.tempo = 124.0;
+        // Eight bars; on the second page, two hats in step 70 played 0.06 beat apart (a 32nd
+        // flick), two in step 74 0.18 apart, and two in step 78 found twice 0.004 apart (one).
+        let hat = DrumClass::ClosedHat;
+        let pat = RackPattern {
+            steps: 8 * 16,
+            hits: vec![
+                (DrumClass::Kick, Cell::on(0), 100, Some(0.0)),
+                (hat, Cell::on(70), 80, Some(0.02)),
+                (hat, Cell::on(70), 60, Some(0.08)),
+                (hat, Cell::on(74), 81, Some(-0.01)),
+                (hat, Cell::on(74), 61, Some(0.17)),
+                (hat, Cell::on(78), 70, Some(0.0)),
+                (hat, Cell::on(78), 90, Some(0.004)),
+            ],
+            bpm: Some(124.0),
+            ..RackPattern::default()
+        };
+        let done = load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Session,
+        );
+        assert_eq!((done.hits, done.regions), (6, 2));
+        let r2 = p.tracks[ti]
+            .regions
+            .iter()
+            .position(|r| r.start_bar == 5.0)
+            .unwrap();
+        let hats_at = |p: &Project| {
+            let r = &p.tracks[ti].regions[r2];
+            let mut v: Vec<f32> = r
+                .notes
+                .iter()
+                .filter(|n| n.pitch == RACK_BASE_NOTE + 2)
+                .map(|n| n.start)
+                .collect();
+            v.sort_by(f32::total_cmp);
+            v
+        };
+        let want = [1.52, 1.58, 2.49, 2.67, 3.504];
+        let close = |a: &[f32]| {
+            a.len() == want.len() && a.iter().zip(want).all(|(x, w)| (x - w).abs() < 1e-5)
+        };
+        assert!(close(&hats_at(&p)), "{:?}", hats_at(&p));
+        let grid = |p: &Project| {
+            let st = rack_state_in(p, ti, r2).unwrap();
+            let notes = &p.tracks[ti].regions[r2].notes;
+            let hits = hits_of(notes, &st, 2, MAX_STEPS);
+            // Every hat note is on the grid, each on a cell of its own.
+            assert_eq!(hits.len(), 5, "{hits:?}");
+            for h in &hits {
+                assert!((st.place(2, h.0) - notes[h.2].start).abs() < 1e-4);
+            }
+            (
+                step_parts(&hits, 6),
+                step_parts(&hits, 10),
+                step_parts(&hits, 14),
+            )
+        };
+        // Each second hit on the part of its step nearest where it was played: step 6 in
+        // triplets (0.08 beat in is nearest 1/3), step 10 in triplets (0.17 in is nearest 2/3);
+        // step 14 one hit, the louder.
+        let (s6, s10, s14) = grid(&p);
+        assert_eq!(s6, [Some(80), Some(60), None]);
+        assert_eq!(s10, [Some(81), None, Some(61)]);
+        assert_eq!(s14, [Some(90)]);
+        // A groove that moves every step moves none of them.
+        let mut g = Groove::default();
+        g.classes.insert(
+            hat,
+            rack_groove::Feel {
+                offsets: [0.03; rack_groove::SLOTS],
+                ..rack_groove::Feel::default()
+            },
+        );
+        set_groove(&mut p, ti, g);
+        assert!(close(&hats_at(&p)), "{:?}", hats_at(&p));
+        grid(&p);
+    }
+
+    #[test]
+    fn while_playing_the_rack_shows_the_region_under_the_playhead() {
+        let (mut p, ti) = three_channel_rack();
+        let pat = RackPattern {
+            steps: 12 * 16,
+            hits: vec![(DrumClass::Kick, Cell::on(0), 100, Some(0.0))],
+            ..RackPattern::default()
+        };
+        load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Session,
+        );
+        let at_bar = |p: &Project, bar: f32| {
+            p.tracks[ti]
+                .regions
+                .iter()
+                .position(|r| r.start_bar == bar)
+                .unwrap()
+        };
+        let (r1, r2, r3) = (at_bar(&p, 1.0), at_bar(&p, 5.0), at_bar(&p, 9.0));
+        let selected = Some((ti, r3));
+        // Stopped: the selected region, wherever the playhead is.
+        p.position_beats = 17.0;
+        p.playing = false;
+        assert_eq!(playing_region(&p, ti), None);
+        assert_eq!(find_step_region(&p, ti, selected), Some(r3));
+        // Playing: the region the playhead is in, on its first beat too.
+        p.playing = true;
+        assert_eq!(playing_region(&p, ti), Some(r2));
+        p.position_beats = 16.0;
+        assert_eq!(playing_region(&p, ti), Some(r2));
+        p.position_beats = 15.999;
+        assert_eq!(playing_region(&p, ti), Some(r1));
+        // Past the last region: none (the window keeps the selected one).
+        p.position_beats = 48.0;
+        assert_eq!(playing_region(&p, ti), None);
+        // Only the rack's own plain MIDI regions.
+        assert_eq!(playing_region(&p, ti + 99), None);
+    }
+
+    #[test]
+    fn every_region_of_a_long_pattern_shows_its_own_played_hits_and_the_groove_leaves_them() {
+        let (mut p, ti) = three_channel_rack();
+        p.tempo = 124.0;
+        // Twelve bars (three regions). Each page plays its steps at times of its own, more
+        // than the groove's reach (0.01 beat) from the first page's and from any straight
+        // step; a hat on bar 5 played early (in the first region), a kick at the end of
+        // bar 8 played late (in the third), a hat on bar 1 played before it (at the end), and
+        // a snare with no time of its own (the groove places it).
+        let mut hits = Vec::new();
+        for page in 0..3usize {
+            let lean = 0.02 + 0.035 * page as f32;
+            for k in [0usize, 6, 10, 32, 38, 48] {
+                let dev = lean + 0.003 * (k % 7) as f32;
+                hits.push((DrumClass::Kick, Cell::on(page * 64 + k), 100, Some(dev)));
+            }
+            for k in [4usize, 12, 20, 28, 36, 44, 52, 60] {
+                let dev = -lean - 0.002 * (k % 5) as f32;
+                hits.push((DrumClass::Snare, Cell::on(page * 64 + k), 90, Some(dev)));
+            }
+            for k in (2..64).step_by(4) {
+                let dev = lean * if k % 8 == 2 { 1.0 } else { -0.7 };
+                hits.push((DrumClass::ClosedHat, Cell::on(page * 64 + k), 70, Some(dev)));
+            }
+        }
+        hits.push((DrumClass::ClosedHat, Cell::on(64), 81, Some(-0.031)));
+        hits.push((DrumClass::Kick, Cell::on(127), 99, Some(0.6)));
+        hits.push((DrumClass::ClosedHat, Cell::on(0), 82, Some(-0.02)));
+        hits.push((DrumClass::Snare, Cell::on(70), 77, None));
+        let n_hits = hits.len();
+        let pat = RackPattern {
+            steps: 12 * 16,
+            hits,
+            bpm: Some(124.0),
+            ..RackPattern::default()
+        };
+        let done = load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Song,
+        );
+        assert_eq!((done.hits, done.regions), (n_hits, 3));
+        let regions: Vec<usize> = [1.0, 5.0, 9.0]
+            .iter()
+            .map(|b| {
+                p.tracks[ti]
+                    .regions
+                    .iter()
+                    .position(|r| r.start_bar == *b)
+                    .unwrap()
+            })
+            .collect();
+        // Each region's grid shows every note in it, each on its own step.
+        let shown = |p: &Project| {
+            for (k, &ri) in regions.iter().enumerate() {
+                let st = rack_state_in(p, ti, ri).unwrap();
+                assert_eq!(st.region_step, k * 64);
+                let notes = &p.tracks[ti].regions[ri].notes;
+                for c in 0..3 {
+                    let pitch = RACK_BASE_NOTE + c as u8;
+                    let mut want: Vec<usize> = (0..notes.len())
+                        .filter(|&i| notes[i].pitch == pitch)
+                        .collect();
+                    let mut got: Vec<usize> = hits_of(notes, &st, c, MAX_STEPS)
+                        .iter()
+                        .map(|h| h.2)
+                        .collect();
+                    want.sort_unstable();
+                    got.sort_unstable();
+                    assert_eq!(got, want, "region {k}, channel {c}");
+                    // A played note is a played hit; its step is where it was played.
+                    for h in hits_of(notes, &st, c, MAX_STEPS) {
+                        let n = &notes[h.2];
+                        assert!((st.place(c, h.0) - n.start).abs() < 1e-4, "region {k}");
+                    }
+                }
+            }
+        };
+        shown(&p);
+        let kicks_2 = steps_on(
+            &p.tracks[ti].regions[regions[1]].notes,
+            &rack_state_in(&p, ti, regions[1]).unwrap(),
+            0,
+            MAX_STEPS,
+        );
+        assert_eq!(kicks_2, [0, 6, 10, 32, 38, 48]);
+        let kicks_3 = steps_on(
+            &p.tracks[ti].regions[regions[2]].notes,
+            &rack_state_in(&p, ti, regions[2]).unwrap(),
+            0,
+            MAX_STEPS,
+        );
+        assert_eq!(
+            kicks_3,
+            [0, 1, 6, 10, 32, 38, 48],
+            "the late kick of bar 8 on bar 9's second step"
+        );
+        let hats_1 = steps_on(
+            &p.tracks[ti].regions[regions[0]].notes,
+            &rack_state_in(&p, ti, regions[0]).unwrap(),
+            2,
+            MAX_STEPS,
+        );
+        assert_eq!(
+            hats_1.last(),
+            Some(&63),
+            "the early hat of bar 5 on bar 4's last step"
+        );
+        // Saved and read back with every page and its origin.
+        let st = rack_state(&p, ti).unwrap();
+        assert_eq!(st.pattern.origin, Some(0.0));
+        assert_eq!(RackState::read(&Some(st.bytes())), st);
+        // A groove that moves every step moves only the snare with no time of its own.
+        let placed = |p: &Project| {
+            let mut v: Vec<(f64, u8)> = regions
+                .iter()
+                .flat_map(|&ri| {
+                    let r = &p.tracks[ti].regions[ri];
+                    let s = p.region_start_beats(r);
+                    r.notes
+                        .iter()
+                        .map(move |n| (s + f64::from(n.start), n.pitch))
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            v
+        };
+        let before = placed(&p);
+        let mut g = Groove::default();
+        for class in [DrumClass::Kick, DrumClass::Snare, DrumClass::ClosedHat] {
+            let f = rack_groove::Feel {
+                offsets: [0.04; rack_groove::SLOTS],
+                ..rack_groove::Feel::default()
+            };
+            g.classes.insert(class, f);
+        }
+        set_groove(&mut p, ti, g);
+        let mut after = placed(&p);
+        let mut before = before;
+        let snare = RACK_BASE_NOTE + 1;
+        let take = |v: &mut Vec<(f64, u8)>, at: f64| {
+            let i = v
+                .iter()
+                .position(|a| (a.0 - at).abs() < 1e-5 && a.1 == snare)
+                .unwrap_or_else(|| panic!("no snare at {at}: {v:?}"));
+            v.remove(i);
+        };
+        // The snare the groove placed moves to the new groove's place.
+        take(&mut before, 70.0 * 0.25);
+        take(&mut after, 70.0 * 0.25 + 0.04);
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            assert!(
+                (a.0 - b.0).abs() < 1e-6 && a.1 == b.1,
+                "a played hit moved: {a:?} -> {b:?}"
+            );
+        }
+        shown(&p);
+        // A rack saved before (no origin, one page) reads as it did.
+        let old = RackState::read(&Some(
+            br#"{"channels":[],"pattern":{"name":"P","source":"s","steps":16,"hits":[[0,3,0,1,90,100,0.01]]}}"#.to_vec(),
+        ));
+        assert_eq!((old.pattern.steps, old.pattern.origin), (16, None));
+        assert_eq!(old.pattern.step_at(64.0), 0);
+    }
+
+    #[test]
+    fn a_drum_picked_for_a_channel_in_the_window_plays() {
+        // A spare channel a session left muted, with no drum class: the kick picked for it
+        // is a kick and is heard. Its level and pan stay.
+        let mut spare = RackChannel {
+            gain_db: -7.0,
+            pan: 0.25,
+            mute: true,
+            ..RackChannel::empty(DrumClass::Fx)
+        };
+        spare.put_by_hand(std::path::Path::new("/lib/k/Kick (Firee).wav"));
+        assert_eq!(spare.class, DrumClass::Kick);
+        assert_eq!(spare.name, "Kick (Firee)");
+        assert!(!spare.mute);
+        assert_eq!((spare.gain_db, spare.pan), (-7.0, 0.25));
+        // A channel with a drum class keeps it: its hits go on playing that drum.
+        let mut snare = RackChannel::empty(DrumClass::Snare);
+        snare.put_by_hand(std::path::Path::new("/lib/k/Clap (Future).wav"));
+        assert_eq!(snare.class, DrumClass::Snare);
+    }
+
+    #[test]
+    fn a_region_moved_after_the_load_still_shows_its_own_pages_hits() {
+        let (mut p, ti) = three_channel_rack();
+        p.tempo = 124.0;
+        // Twelve bars (three regions), each page's hits played at times of its own.
+        let mut hits = Vec::new();
+        for page in 0..3usize {
+            let lean = 0.02 + 0.035 * page as f32;
+            for k in [0usize, 6, 10, 32, 38, 48] {
+                let dev = lean + 0.003 * (k % 7) as f32;
+                hits.push((DrumClass::Kick, Cell::on(page * 64 + k), 100, Some(dev)));
+            }
+            for k in (2..64).step_by(4) {
+                let dev = lean * if k % 8 == 2 { 1.0 } else { -0.7 };
+                hits.push((DrumClass::ClosedHat, Cell::on(page * 64 + k), 70, Some(dev)));
+            }
+        }
+        let pat = RackPattern {
+            steps: 12 * 16,
+            hits,
+            bpm: Some(124.0),
+            ..RackPattern::default()
+        };
+        load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Song,
+        );
+        // The pages go elsewhere, as an arrangement lays them out: the third to bar 1, the
+        // first to bar 5, the second to bar 21 and a few milliseconds late (off every step).
+        for r in p.tracks[ti].regions.iter_mut() {
+            r.start_bar = if r.start_bar == 9.0 {
+                1.0
+            } else if r.start_bar == 1.0 {
+                5.0
+            } else {
+                21.0084
+            };
+        }
+        for (bar, page) in [(1.0f32, 2usize), (5.0, 0), (21.0084, 1)] {
+            let ri = p.tracks[ti]
+                .regions
+                .iter()
+                .position(|r| r.start_bar == bar)
+                .unwrap();
+            let st = rack_state_in(&p, ti, ri).unwrap();
+            assert_eq!(st.region_step, page * 64, "the region at bar {bar}");
+            let notes = &p.tracks[ti].regions[ri].notes;
+            assert_eq!(
+                steps_on(notes, &st, 0, MAX_STEPS),
+                [0, 6, 10, 32, 38, 48],
+                "the kicks of the region at bar {bar}"
+            );
+            for c in [0usize, 2] {
+                let pitch = RACK_BASE_NOTE + c as u8;
+                let held = notes.iter().filter(|n| n.pitch == pitch).count();
+                let shown = hits_of(notes, &st, c, MAX_STEPS);
+                assert_eq!(shown.len(), held, "bar {bar}, channel {c}");
+                for h in shown {
+                    assert!((st.place(c, h.0) - notes[h.2].start).abs() < 1e-4);
+                }
+            }
+        }
+        // A region with no notes is read by where it lies.
+        let ri = p.tracks[ti]
+            .regions
+            .iter()
+            .position(|r| r.start_bar == 5.0)
+            .unwrap();
+        p.tracks[ti].regions[ri].notes.clear();
+        assert_eq!(rack_state_in(&p, ti, ri).unwrap().region_step, 64);
+    }
+
+    #[test]
+    fn a_piece_cut_off_a_region_that_lies_off_the_grid_shows_its_own_hits() {
+        let (mut p, ti) = three_channel_rack();
+        p.tempo = 124.0;
+        let mut hits = Vec::new();
+        for page in 0..3usize {
+            let lean = 0.02 + 0.035 * page as f32;
+            for k in [0usize, 6, 10, 32, 38, 48] {
+                let dev = lean + 0.003 * (k % 7) as f32;
+                hits.push((DrumClass::Kick, Cell::on(page * 64 + k), 100, Some(dev)));
+            }
+            for k in (2..64).step_by(4) {
+                let dev = lean * if k % 8 == 2 { 1.0 } else { -0.7 };
+                hits.push((DrumClass::ClosedHat, Cell::on(page * 64 + k), 70, Some(dev)));
+            }
+        }
+        let pat = RackPattern {
+            steps: 12 * 16,
+            hits,
+            bpm: Some(124.0),
+            ..RackPattern::default()
+        };
+        load_pattern(
+            &mut p,
+            Some(ti),
+            None,
+            &pat,
+            Groove::default(),
+            None,
+            PatternTempo::Song,
+        );
+        // The arrangement lies a few milliseconds early (a pair-drums nudge), one bar in.
+        for r in p.tracks[ti].regions.iter_mut() {
+            r.start_bar += 0.9963;
+        }
+        // The Scissors at bar 8: two bars and a little into the second region (page 1).
+        let ri = p.tracks[ti]
+            .regions
+            .iter()
+            .position(|r| (r.start_bar - 5.9963).abs() < 1e-6)
+            .unwrap();
+        let held_before = p.tracks[ti].regions[ri].notes.len();
+        let at = p.bar_to_beats(7.0);
+        assert!(p.split_region(ti, ri, at));
+        let pieces: Vec<usize> = (0..p.tracks[ti].regions.len())
+            .filter(|&i| {
+                let b = p.tracks[ti].regions[i].start_bar;
+                (b - 5.9963).abs() < 1e-6 || (b - 8.0).abs() < 1e-6
+            })
+            .collect();
+        assert_eq!(pieces.len(), 2);
+        let mut held_after = 0;
+        for &i in &pieces {
+            let st = rack_state_in(&p, ti, i).unwrap();
+            let r = &p.tracks[ti].regions[i];
+            let right = (r.start_bar - 8.0).abs() < 1e-6;
+            assert_eq!(st.region_step, if right { 96 } else { 64 });
+            if right {
+                assert!(
+                    (st.region_shift - 0.0148).abs() < 1e-3,
+                    "{}",
+                    st.region_shift
+                );
+            } else {
+                assert_eq!(st.region_shift, 0.0);
+            }
+            held_after += r.notes.len();
+            for c in [0usize, 2] {
+                let pitch = RACK_BASE_NOTE + c as u8;
+                let held = r.notes.iter().filter(|n| n.pitch == pitch).count();
+                let shown = hits_of(&r.notes, &st, c, MAX_STEPS);
+                assert_eq!(shown.len(), held, "channel {c}, right piece: {right}");
+                for h in shown {
+                    assert!((st.place(c, h.0) - r.notes[h.2].start).abs() < 1e-4);
+                }
+            }
+            let kicks: &[usize] = if right { &[0, 6, 16] } else { &[0, 6, 10] };
+            assert_eq!(
+                steps_on(&r.notes, &st, 0, MAX_STEPS),
+                kicks,
+                "right: {right}"
+            );
+        }
+        assert_eq!(held_after, held_before);
+        // A step put on by hand in the cut piece goes on that piece's step line.
+        let i = pieces
+            .iter()
+            .copied()
+            .find(|&i| (p.tracks[ti].regions[i].start_bar - 8.0).abs() < 1e-6)
+            .unwrap();
+        let st = rack_state_in(&p, ti, i).unwrap();
+        set_step(&mut p.tracks[ti].regions[i], &st, 1, 4, true);
+        let n = p.tracks[ti].regions[i]
+            .notes
+            .iter()
+            .find(|n| n.pitch == RACK_BASE_NOTE + 1)
+            .unwrap();
+        assert!(
+            (n.start - (1.0 - st.region_shift)).abs() < 1e-4,
+            "{}",
+            n.start
+        );
+        assert_eq!(
+            steps_on(&p.tracks[ti].regions[i].notes, &st, 1, MAX_STEPS),
+            [4]
+        );
     }
 
     #[test]
@@ -3546,7 +4820,7 @@ mod tests {
         let st = rack_state(&p, ti).unwrap();
         let new =
             set_hit_velocity(&mut p.tracks[ti].regions[ri], &st, 0, Cell::on(0), 100).unwrap();
-        assert_eq!(new.pattern.velocity_at(0, Cell::on(0)), Some((100, 100)));
+        assert_eq!(new.pattern.velocity_at(0, Cell::on(0), 0), Some((100, 100)));
         commit(&mut p, ti, &st, new.clone());
         let mut back = new.clone();
         back.velocity_amount = 1.0;
@@ -3566,17 +4840,17 @@ mod tests {
             }],
             ..LoadedPattern::default()
         };
-        assert_eq!(lp.velocity_at(0, Cell::on(19)), Some((77, 90)));
+        assert_eq!(lp.velocity_at(0, Cell::on(19), 0), Some((77, 90)));
         // A played hit plays where it was played in every repeat of the pattern.
-        let at = lp.played_at(0, Cell::on(19)).unwrap();
+        let at = lp.played_at(0, Cell::on(19), 0, 0.0).unwrap();
         assert!((at - (19.0 * 0.25 - 0.031)).abs() < 1e-5, "{at}");
-        assert_eq!(lp.played_cell(0, at), Some(Cell::on(19)));
-        assert_eq!(lp.played_cell(0, at + 0.01), None);
+        assert_eq!(lp.played_cell(0, at, 0, 0.0), Some(Cell::on(19)));
+        assert_eq!(lp.played_cell(0, at + 0.01, 0, 0.0), None);
         // A hit played ahead of the pattern's start sits that far ahead of its end.
         let mut early = lp.clone();
         early.hits[0].cell = Cell::on(0);
-        assert!((early.played_at(0, Cell::on(0)).unwrap() - (4.0 - 0.031)).abs() < 1e-5);
-        assert_eq!(early.played_cell(0, 4.0 - 0.031), Some(Cell::on(0)));
+        assert!((early.played_at(0, Cell::on(0), 0, 0.0).unwrap() - (4.0 - 0.031)).abs() < 1e-5);
+        assert_eq!(early.played_cell(0, 4.0 - 0.031, 0, 0.0), Some(Cell::on(0)));
         assert_eq!(LoadedPattern::from_json(&lp.to_json()), lp);
     }
 

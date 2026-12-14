@@ -46,6 +46,11 @@ pub struct EngineSync {
     /// Each track's plug-ins as (has an instrument, has effects, their own delay in samples),
     /// from the plug-in host; the block delay of running them is added here.
     pub plugin_shape: Vec<(bool, bool, usize)>,
+    /// Each track's running plug-ins as the side chains are planned from them, from the
+    /// plug-in host (`PluginHost::keyed`), and what the engine was last sent for each track:
+    /// the `made` count of its plug-ins then, the delay into its effects and its feeds.
+    pub plugin_keyed: Vec<crate::sidechain::Keyed>,
+    keys_sent: Vec<KeysSent>,
     /// Record > Process Buffer wanted, in frames (0: every plug-in in the I/O callback), and
     /// what the engine was last told.
     pub process_buffer: u32,
@@ -164,7 +169,7 @@ fn monitors_of(p: &Project) -> Vec<MonitorTrack> {
 }
 
 /// Where track `i`'s signal goes: its sends, and for an Aux strip the bus it listens to.
-fn route_of(p: &Project, i: usize) -> Route {
+pub(crate) fn route_of(p: &Project, i: usize) -> Route {
     let Some(t) = p.tracks.get(i) else {
         return Route::default();
     };
@@ -460,10 +465,20 @@ fn pdc_plan_with(
             actual_delay: plugin_delay,
             live: &[],
             low_latency: !live.is_empty(),
+            keys: &[],
         },
     )
     .pdc
 }
+
+/// A track's side chain as the engine was last sent it: how often the track's plug-ins had
+/// been replaced then, the delay of its sound into its effects, and its feeds as (source
+/// track, effect, delay of the feed).
+type KeysSent = (u64, usize, Vec<(usize, u8, usize)>);
+
+/// A track's side chain as planned: the delay of its sound into its plug-in effects, and its
+/// feeds as (source track, effect, delay of the feed), all in samples.
+type KeyPlan = (usize, Vec<(usize, u8, usize)>);
 
 /// What the delay compensation is planned from.
 struct PlanInput<'a> {
@@ -480,6 +495,8 @@ struct PlanInput<'a> {
     /// The tracks whose plug-ins run live (see [`live_set`]).
     live: &'a [bool],
     low_latency: bool,
+    /// Each track's side-chain feeds (see `crate::sidechain`); empty: none.
+    keys: &'a [crate::sidechain::TrackKeys],
 }
 
 /// The delay compensation of every track and what follows from it.
@@ -493,6 +510,9 @@ struct Plan {
     /// up to the Stereo Out (see `Command::SetOutputDelay`).
     strips: usize,
     master: usize,
+    /// Each track's side chain: the delay of its sound into its plug-in effects, and its
+    /// feeds as (source track, effect, delay of the feed), all in samples.
+    keys: Vec<KeyPlan>,
 }
 
 /// Delay compensation for every track. The levels (how late every plain strip and every Aux
@@ -519,6 +539,49 @@ fn pdc_plan_full(p: &Project, sample_rate: f32, input: &PlanInput) -> Plan {
         })
         .collect();
     let at = |v: &[usize], i: usize| v.get(i).copied().unwrap_or(0);
+    // Side chains: a feed must reach its effect in time with the track's own sound. The
+    // source's sound is taken after its effects, so it is as late as the whole source strip;
+    // a track whose own sound gets to its effects sooner than that waits for the feed
+    // (`wait`, which is part of its delay from here on). Only tracks that are not live wait,
+    // and only for a source of their own kind (plain or Aux) that is not live either: a
+    // live track's input is never held back, and the sound of a live track or of an Aux strip
+    // comes at the level every strip is brought to, which a plain track cannot wait for
+    // without being late itself. Those feeds are late instead (see `keys` below).
+    let is_live = |i: usize| flag(input.llm_live, i) || flag(input.live, i);
+    let fx_part = |i: usize| input.keys.get(i).map_or(0, |k| k.fx_part);
+    let mut wait = vec![0usize; own.len()];
+    for _ in 0..4 {
+        let mut moved = false;
+        for (i, k) in input.keys.iter().enumerate().take(own.len()) {
+            if k.feeds.is_empty() || is_live(i) {
+                continue;
+            }
+            let is_aux = p.aux_bus_of(i) > 0;
+            let enters = (own[i] + at(input.actual_delay, i)).saturating_sub(fx_part(i));
+            let need = k
+                .feeds
+                .iter()
+                .filter(|f| {
+                    f.source < own.len()
+                        && !is_live(f.source)
+                        && (p.aux_bus_of(f.source) > 0) == is_aux
+                })
+                .map(|f| {
+                    let tap = own[f.source] + wait[f.source] + at(input.actual_delay, f.source);
+                    tap.saturating_sub(enters + f.pre)
+                })
+                .max()
+                .unwrap_or(0);
+            if need != wait[i] {
+                wait[i] = need;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let own: Vec<usize> = own.iter().zip(&wait).map(|(o, w)| o + w).collect();
     let basis: Vec<usize> = (0..own.len())
         .map(|i| own[i] + at(input.basis_delay, i))
         .collect();
@@ -564,11 +627,40 @@ fn pdc_plan_full(p: &Project, sample_rate: f32, input: &PlanInput) -> Plan {
             }
         })
         .collect();
+    // Each feed waits for the track's own sound: both are told from when the transport
+    // rendered them. A plain track's sound starts `content` late (a live track's regions),
+    // an Aux strip's at the level the plain strips are brought to.
+    let base = |i: usize| {
+        if p.aux_bus_of(i) > 0 {
+            plain
+        } else {
+            content[i]
+        }
+    };
+    let keys = (0..own.len())
+        .map(|i| {
+            let Some(k) = input.keys.get(i) else {
+                return (0, Vec::new());
+            };
+            let enters = base(i) + actual[i].saturating_sub(fx_part(i));
+            let feeds = k
+                .feeds
+                .iter()
+                .filter(|f| f.source < own.len())
+                .map(|f| {
+                    let tap = base(f.source) + actual[f.source];
+                    (f.source, f.effect, (enters + f.pre).saturating_sub(tap))
+                })
+                .collect();
+            (wait[i], feeds)
+        })
+        .collect();
     Plan {
         pdc,
         content,
         strips: plain,
         master: plain + aux,
+        keys,
     }
 }
 
@@ -976,6 +1068,12 @@ impl EngineSync {
         )
     }
 
+    /// The output channels the Stereo Out plays on, counted from 1 (see
+    /// [`Engine::stereo_out`]).
+    pub fn stereo_out(&self) -> Option<(usize, usize)> {
+        self.engine.stereo_out()
+    }
+
     pub fn new(engine: Engine, p: &Project) -> Self {
         let mut sync = Self {
             engine,
@@ -984,6 +1082,8 @@ impl EngineSync {
             io_buffer: 0,
             buffer_asked: 0,
             plugin_shape: Vec::new(),
+            plugin_keyed: Vec::new(),
+            keys_sent: Vec::new(),
             process_buffer: 0,
             process_sent: None,
             lives: Vec::new(),
@@ -1433,6 +1533,7 @@ impl EngineSync {
         } else {
             Vec::new()
         };
+        let keys = self.track_keys(p, &live);
         let full = pdc_plan_full(
             p,
             sr,
@@ -1443,6 +1544,7 @@ impl EngineSync {
                 actual_delay: &actual,
                 live: &live,
                 low_latency: self.low_latency,
+                keys: &keys,
             },
         );
         let plan = &full.pdc;
@@ -1485,6 +1587,35 @@ impl EngineSync {
                 self.contents[i] = want;
             }
         }
+        // Side chains: sent when they change, and again after a track's plug-ins were
+        // replaced (the engine stops a strip's feeds then). A track that never had one is
+        // sent nothing.
+        self.keys_sent.resize(n, (0, 0, Vec::new()));
+        for i in 0..n {
+            let (wait, feeds) = full.keys.get(i).cloned().unwrap_or_default();
+            let made = self.plugin_keyed.get(i).map_or(0, |k| k.made);
+            let none = wait == 0 && feeds.is_empty();
+            let sent = &self.keys_sent[i];
+            let had = sent.1 != 0 || !sent.2.is_empty();
+            if (none && !had) || (sent.0 == made && sent.1 == wait && sent.2 == feeds) {
+                continue;
+            }
+            let list: Vec<prowave_engine::KeyFeed> = feeds
+                .iter()
+                .map(|&(source, effect, delay)| prowave_engine::KeyFeed {
+                    source: source as u16,
+                    effect,
+                    delay,
+                })
+                .collect();
+            if !self.send(Command::SetSidechain {
+                track: i as u16,
+                sc: Box::new(prowave_engine::Sidechain::new(&list, wait)),
+            }) {
+                return;
+            }
+            self.keys_sent[i] = (made, wait, feeds);
+        }
         let delay = (full.strips as u32, full.master as u32);
         if self.output_delay != Some(delay)
             && self.send(Command::SetOutputDelay {
@@ -1501,6 +1632,34 @@ impl EngineSync {
                 self.automation = lanes;
             }
         }
+    }
+
+    /// Each track's side-chain feeds, and the delay of its plug-in effects where they run:
+    /// their own and the block of running them.
+    fn track_keys(&self, p: &Project, live: &[bool]) -> Vec<crate::sidechain::TrackKeys> {
+        let io = self.engine.buffer_frames().max(1);
+        let pb = self.process_buffer;
+        if self
+            .plugin_keyed
+            .iter()
+            .all(|k| k.inputs == 0 && k.made == 0)
+        {
+            return Vec::new();
+        }
+        (0..p.tracks.len().min(MAX_TRACKS))
+            .map(|i| {
+                let Some(keyed) = self.plugin_keyed.get(i) else {
+                    return crate::sidechain::TrackKeys::default();
+                };
+                let (_, fx, _) = self.plugin_shape.get(i).copied().unwrap_or_default();
+                let is_live = live.get(i).copied().unwrap_or(false);
+                let hop = prowave_engine::plugin_host_delay(false, fx, is_live, pb, io);
+                crate::sidechain::TrackKeys {
+                    fx_part: hop + keyed.fx_delay.iter().sum::<usize>(),
+                    feeds: crate::sidechain::feeds_of(p, i, keyed),
+                }
+            })
+            .collect()
     }
 
     /// Each track's plug-in delay in samples, (as if pre-rendered, where it runs): their own
@@ -1744,6 +1903,19 @@ impl EngineSync {
         self.engine.shared().overloads()
     }
 
+    /// The engine's dropout counters as they stand, for the debug log: the audio and playback
+    /// threads only count (atomics); the interface reads them here and writes the line.
+    pub fn trouble(&self) -> crate::debug_log::Trouble {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = self.engine.shared();
+        crate::debug_log::Trouble {
+            overloads: s.overloads(),
+            xruns: s.xruns.load(Relaxed),
+            disk_underruns: s.underruns.load(Relaxed),
+            playback_underruns: s.prerender_underruns.load(Relaxed),
+        }
+    }
+
     /// The heaviest plug-in since the last call: (track, slot, load).
     pub fn take_heaviest_plugin(&self) -> Option<(u16, u8, f32)> {
         self.engine.shared().take_heaviest_plugin()
@@ -1806,6 +1978,7 @@ mod tests {
             hidden: false,
             icon: None,
             vca: None,
+            key_id: 0,
             midi_port: None,
             soundfont: None,
             au_instrument: None,
@@ -1813,6 +1986,7 @@ mod tests {
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
+            midi_io: crate::midi_routing::TrackMidi::default(),
             midi_fx: Vec::new(),
         }
     }
@@ -2037,6 +2211,7 @@ mod tests {
                     actual_delay: &delay(live),
                     live,
                     low_latency: false,
+                    keys: &[],
                 },
             )
         };
@@ -2092,6 +2267,69 @@ mod tests {
     }
 
     #[test]
+    fn a_side_chain_feed_reaches_its_effect_with_the_tracks_own_sound() {
+        use crate::sidechain::{PlanFeed, TrackKeys};
+        let mut p = Project::empty();
+        p.tracks.clear();
+        let kick = p.add_track(TrackKind::Instrument);
+        let bass = p.add_track(TrackKind::Instrument);
+        let feed = |pre| TrackKeys {
+            fx_part: 512,
+            feeds: vec![PlanFeed {
+                source: kick,
+                effect: 0,
+                pre,
+            }],
+        };
+        let plan = |delays: &[usize], live: &[bool], keys: &[TrackKeys]| {
+            pdc_plan_full(
+                &p,
+                48_000.0,
+                &PlanInput {
+                    llm_live: &[],
+                    paths: &[],
+                    basis_delay: delays,
+                    actual_delay: delays,
+                    live,
+                    low_latency: false,
+                    keys,
+                },
+            )
+        };
+        // The kick has an instrument and effects (two blocks of 512), the bass an instrument
+        // and a compressor: the bass's sound gets to the compressor after 512 samples, the
+        // kick's is taken after 1024. The bass waits 512 for it, which makes its strip the
+        // latest; the kick is brought to it.
+        let keys = [TrackKeys::default(), feed(0)];
+        let full = plan(&[1024, 1024], &[], &keys);
+        assert_eq!(full.keys[bass], (512, vec![(kick, 0, 0)]));
+        assert_eq!(full.keys[kick], (0, Vec::new()));
+        assert_eq!(
+            (full.pdc[kick].0, full.pdc[bass].0, full.strips),
+            (512, 0, 1536)
+        );
+        // The kick with no effects is taken when the bass gets to its compressor: no wait.
+        let full = plan(&[512, 1024], &[], &keys);
+        assert_eq!(full.keys[bass], (0, vec![(kick, 0, 0)]));
+        assert_eq!(full.strips, 1024);
+        // An effect of 64 samples ahead of the compressor: the feed waits for it.
+        let full = plan(&[512, 1024], &[], &[TrackKeys::default(), feed(64)]);
+        assert_eq!(full.keys[bass], (0, vec![(kick, 0, 64)]));
+        // A source that is live (its regions are played late, so that its sound comes with
+        // every other strip's) is not waited for: nothing moves, and its feed comes late.
+        let full = plan(&[1024, 1024], &[true, false], &keys);
+        assert_eq!(full.keys[bass], (0, vec![(kick, 0, 0)]));
+        assert_eq!(full.strips, 1024);
+        // No side chain: the plan is what it was.
+        let full = plan(&[1024, 1024], &[], &[]);
+        assert_eq!(
+            (full.pdc[kick], full.pdc[bass], full.strips),
+            ((0, 0), (0, 0), 1024)
+        );
+        assert!(full.keys.iter().all(|k| *k == (0, Vec::new())));
+    }
+
+    #[test]
     fn low_latency_live_regions_wait_for_the_aux_too() {
         use crate::model::{Insert, SendSlot};
         use prowave_engine::FxKind;
@@ -2126,6 +2364,7 @@ mod tests {
                 actual_delay: &[],
                 live: &live,
                 low_latency: true,
+                keys: &[],
             },
         );
         assert_eq!(full.master, look, "the click waits for the Aux");
@@ -3006,6 +3245,7 @@ mod tests {
                             actual_delay: &[host(live[0]), 0],
                             live: &live,
                             low_latency: llm,
+                            keys: &[],
                         },
                     );
                     let delay = plan.master as u32;
@@ -3020,6 +3260,9 @@ mod tests {
                         let mut rec = Recorder::default();
                         rec.set_heard_latency(device_us + comp as u32);
                         let mut q = p.clone();
+                        // MIDI is recorded on the tracks in front, where it sounds: with the
+                        // audio track selected the instrument is record-enabled.
+                        q.tracks[0].rec = true;
                         q.recording = true;
                         q.playing = true;
                         q.position_beats = 0.0;

@@ -22,6 +22,8 @@ pub struct UnitState {
     pub search: String,
     /// The parameter list, read once.
     pub params: Option<Vec<HostParam>>,
+    /// Unified preset bank (factory + `.aupreset`/`.vstpreset` disk files), read once.
+    pub presets: Option<crate::preset_bank::PresetBank>,
 }
 
 /// What the unit's keys asked for this frame.
@@ -33,10 +35,16 @@ pub struct UnitOut {
     pub bypass: bool,
     /// Compare A (0) or B (1).
     pub compare: Option<usize>,
-    pub preset: Option<i32>,
+    /// Index into `UnitState::presets`.
+    pub preset_index: Option<usize>,
     /// Parameters moved on the host-drawn editor: (key, value).
     pub edits: Vec<(u32, f32)>,
+    /// The Side Chain menu's pick: the source track, or `None` for no side chain.
+    pub sidechain: Option<Option<usize>>,
 }
+
+/// A Side Chain menu: the tracks it offers as (track, name), and the source now.
+pub type SideChainMenu<'a> = (&'a [(usize, String)], Option<usize>);
 
 /// Where the unit sits: its strip's plate and the automation of its parameters.
 pub struct Where<'a> {
@@ -49,6 +57,10 @@ pub struct Where<'a> {
     /// Automation of parameter `key`: `Some(true)` an envelope plays it, `Some(false)`
     /// overridden by hand.
     pub automated: &'a dyn Fn(u32) -> Option<bool>,
+    /// The Side Chain menu of an effect that has a side-chain input (Logic: the menu at the
+    /// top right of the plug-in window): the tracks it offers as (track, name), and the
+    /// source now. `None`: the plug-in has no such input.
+    pub sidechain: Option<SideChainMenu<'a>>,
 }
 
 const PAD: f32 = 26.0;
@@ -163,6 +175,18 @@ pub fn draw(
             state.params = Some(h.host_params());
         }
     }
+    if state.presets.is_none() {
+        if let Some(h) = handle {
+            let current = h.preset().map(|(n, _)| n);
+            state.presets = Some(crate::preset_bank::PresetBank::build(
+                &uid.to_string(),
+                at.name,
+                h.format(),
+                h.presets(),
+                current,
+            ));
+        }
+    }
     let format = handle.map_or("FX", |h| h.format());
     let (name, maker) = split_name(at.name);
     let plate = gear::Plate {
@@ -174,7 +198,7 @@ pub fn draw(
     let id = egui::Id::unique("plugin_unit").with(uid);
     let on = at.bypassed.map(|b| !b);
     let (head, _) = gear::unit_window(ctx, id, WIDTH, &plate, on, |ui| {
-        transport_row(ui, id, state, handle, maker, &mut out);
+        transport_row(ui, id, state, handle, maker, at, &mut out);
         if state.generic {
             if let (Some(h), Some(params)) = (handle, state.params.as_ref()) {
                 editor(ui, id, h, params, &mut state.search, at, &mut out);
@@ -193,35 +217,26 @@ fn transport_row(
     state: &UnitState,
     handle: Option<&PluginHandle>,
     maker: &str,
+    at: &Where,
     out: &mut UnitOut,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, 78.0), Sense::hover());
     let p = ui.painter().clone();
     let cy = rect.top() + 40.0;
-    let presets = handle.map(|h| h.presets()).unwrap_or_default();
-    let current = handle.and_then(|h| h.preset());
+    let bank = state.presets.as_ref();
     // Steppers and the preset LCD.
     let k = 30.0;
     let left = rect.left() + PAD;
     let prev = Rect::from_min_size(pos2(left, cy - k / 2.0), vec2(k, k));
-    let lcd = Rect::from_min_size(pos2(prev.right() + 8.0, cy - 25.0), vec2(300.0, 50.0));
+    // The preset LCD gives up room for the Side Chain menu.
+    let lcd_w = if at.sidechain.is_some() { 180.0 } else { 300.0 };
+    let lcd = Rect::from_min_size(pos2(prev.right() + 8.0, cy - 25.0), vec2(lcd_w, 50.0));
     let next = Rect::from_min_size(pos2(lcd.right() + 8.0, cy - k / 2.0), vec2(k, k));
-    let step = |d: i32| -> Option<i32> {
-        if presets.is_empty() {
-            return None;
-        }
-        let i = current
-            .as_ref()
-            .and_then(|(n, _)| presets.iter().position(|(m, _)| m == n))
-            .map_or(if d > 0 { -1 } else { 0 }, |i| i as i32);
-        let j = (i + d).rem_euclid(presets.len() as i32) as usize;
-        Some(presets[j].0)
-    };
     if gear::glyph_key(ui, prev, id.with("prev"), Cap::Bone, false, Glyph::Left).clicked() {
-        out.preset = step(-1);
+        out.preset_index = bank.and_then(|b| b.next_index(-1));
     }
     if gear::glyph_key(ui, next, id.with("next"), Cap::Bone, false, Glyph::Right).clicked() {
-        out.preset = step(1);
+        out.preset_index = bank.and_then(|b| b.next_index(1));
     }
     let glass = gear::lcd(&p, lcd);
     gear::lcd_label(
@@ -238,10 +253,11 @@ fn transport_row(
             maker,
         );
     }
-    let shown = match &current {
-        Some((_, n)) => n.clone(),
-        None => "--".to_string(),
-    };
+    let shown = bank
+        .and_then(|b| b.current().map(|e| e.name.clone()))
+        .or_else(|| handle.and_then(|h| h.preset()).map(|(_, n)| n))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "--".to_string());
     let t = gear::fit(&p, &shown, 15.0, glass.width() - 16.0);
     gear::lcd_text(
         &p,
@@ -256,10 +272,17 @@ fn transport_row(
         egui::ScrollArea::vertical()
             .max_height(360.0)
             .show(ui, |ui| {
-                for (n, name) in &presets {
-                    let sel = current.as_ref().is_some_and(|(c, _)| c == n);
-                    if ui.selectable_label(sel, name).clicked() {
-                        out.preset = Some(*n);
+                if let Some(b) = bank {
+                    for (idx, entry) in b.entries.iter().enumerate() {
+                        let sel = b.current_index == Some(idx);
+                        let label = if entry.category == "Factory" || entry.category == "User" {
+                            entry.name.clone()
+                        } else {
+                            format!("{} / {}", entry.category, entry.name)
+                        };
+                        if ui.selectable_label(sel, label).clicked() {
+                            out.preset_index = Some(idx);
+                        }
                     }
                 }
             });
@@ -284,6 +307,27 @@ fn transport_row(
             out.compare = Some(i);
         }
         x += 56.0;
+    }
+    // Side Chain: the track whose sound the plug-in's side-chain input hears.
+    if let Some((sources, current)) = at.sidechain {
+        let x = x + 12.0;
+        gear::silk(
+            &p,
+            pos2(x, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            "Side Chain",
+            10.5,
+            gear::PRINT(),
+        );
+        let field = Rect::from_min_size(pos2(x, cy - k / 2.0), vec2(118.0, k));
+        let mut names: Vec<&str> = vec![tr("Off")];
+        names.extend(sources.iter().map(|(_, n)| n.as_str()));
+        let now = current
+            .and_then(|c| sources.iter().position(|(t, _)| *t == c))
+            .map_or(0, |i| i + 1);
+        if let Some(i) = gear::choice_field(ui, field, id.with("sidechain"), &names, now, true) {
+            out.sidechain = Some(i.checked_sub(1).and_then(|i| sources.get(i)).map(|s| s.0));
+        }
     }
     // The views: the plug-in's window or the host's knobs.
     let right = rect.right() - PAD;

@@ -3,7 +3,8 @@
 //! A release build aborts on a panic (`panic = "abort"`), and plug-ins run inside the
 //! program, so a panic ends the session. The panic hook installed here writes what happened to
 //! the log first: the time, the version, the thread, the message and a backtrace. The file
-//! keeps the last [`KEEP`] crashes. Nothing is sent anywhere.
+//! keeps the last [`KEEP`] crashes. Nothing is sent anywhere. The same hook writes the panic to
+//! the debug log (`debug_log.rs`) as well.
 use std::path::{Path, PathBuf};
 
 /// How many crashes the log keeps.
@@ -31,6 +32,15 @@ fn install_at(file: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         // A log that cannot be written must not stand in the way of the report.
         let _ = append(&file, &entry(info));
+        // The debug log has it too, in line with what the app did before it.
+        crate::debug_log::panic(
+            std::thread::current().name().unwrap_or("(unnamed)"),
+            info.payload_as_str().unwrap_or("(no message)"),
+            &info
+                .location()
+                .map_or_else(|| "(unknown)".to_string(), ToString::to_string),
+            &std::backtrace::Backtrace::force_capture().to_string(),
+        );
         before(info);
     }));
 }

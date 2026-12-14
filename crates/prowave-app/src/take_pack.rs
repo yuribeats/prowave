@@ -10,6 +10,9 @@
 //! earliest first, and keeps its place in time. The comp plays, in each stretch, the latest
 //! take that covers it (as a cycle recording plays its last take), so packing does not change
 //! what is heard where the regions did not overlap.
+//!
+//! MIDI regions never overlap (`midi_overlap.rs`), so a region of the track that was not
+//! selected and lies in the folder's span becomes one more take of the folder.
 
 use crate::model::{Project, Take, TakeFolder};
 use crate::tracks_area::TracksView;
@@ -111,7 +114,11 @@ pub(crate) fn pack(p: &mut Project, v: &mut TracksView) {
     let at = sorted[0];
     regions.insert(at, packed);
     p.song_rev += 1;
-    v.select_only(t, at);
+    // A MIDI region that was not selected and lies inside the folder's span would be under
+    // it: it becomes a take of the folder too, with its notes, played where no selected
+    // region reached (`midi_overlap.rs`).
+    let merged = p.merge_midi_overlaps(t, None);
+    v.select_only(t, merged.follow(t, at).unwrap_or(at));
 }
 
 #[cfg(test)]
@@ -222,8 +229,11 @@ mod tests {
         assert!(crate::menus::enabled("Pack Take Folder", &r.p, &r.s));
         crate::menus::apply("Pack Take Folder", &mut r.p, &mut r.s);
         r.frame(vec![]);
-        assert_eq!(r.p.tracks[0].regions.len(), 2);
-        assert!(r.p.tracks[0].regions[0].folder.is_some());
+        // A and C are packed; B, which lay between them, is a third take of the folder.
+        assert_eq!(r.p.tracks[0].regions.len(), 1);
+        let folder = r.p.tracks[0].regions[0].folder.as_ref().unwrap();
+        assert_eq!(folder.takes.len(), 3);
+        assert_eq!(r.s.tracks.selection(), vec![(0, 0)]);
         assert!(hist.record(&r.p));
         assert!(hist.undo(&mut r.p));
         assert!(!hist.can_undo(), "one step");

@@ -210,6 +210,9 @@ impl FlexEdit {
     pub fn fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+        // The stretcher's version: sound kept from an older one is made again (2: Polyphonic
+        // in one pass, pieces that fade into each other).
+        mix(2);
         for b in self.original.path.to_string_lossy().bytes() {
             mix(u64::from(b));
         }
@@ -360,6 +363,9 @@ pub struct FlexState {
     groove_seen: u64,
     /// A [`groove_key`] not made yet and when it was first seen (as `waiting`).
     groove_waiting: Option<(u64, Instant)>,
+    /// Edit > Audio Follows Tempo: audio that does not follow the tempo, stretched when it
+    /// changes.
+    pub auto: crate::audio_follow::Auto,
 }
 
 impl FlexState {
@@ -1182,6 +1188,12 @@ pub fn poll(ctx: &egui::Context, p: &mut Project, s: &mut UiState) {
         remove(p, t, r, ctx);
     }
     poll_tasks(p, s);
+    let waiting = false;
+    if waiting {
+        s.flex.auto.note(p);
+    } else {
+        s.flex.auto.look(p);
+    }
     follow_all(p, &mut s.flex);
     groove_all(p, s);
     start_renders(ctx, p, s);
@@ -1688,7 +1700,7 @@ pub(crate) mod tests {
         std::fs::write(path, b).unwrap();
     }
 
-    fn project_with(path: &std::path::Path) -> (Project, usize) {
+    pub(crate) fn project_with(path: &std::path::Path) -> (Project, usize) {
         let mut p = Project::empty();
         p.tempo = 120.0;
         crate::import::import_audio(&mut p, path, &egui::Context::default()).unwrap();
@@ -1699,7 +1711,7 @@ pub(crate) mod tests {
     }
 
     /// Polls until nothing is running.
-    fn settle(p: &mut Project, s: &mut UiState) {
+    pub(crate) fn settle(p: &mut Project, s: &mut UiState) {
         let ctx = egui::Context::default();
         let began = std::time::Instant::now();
         loop {

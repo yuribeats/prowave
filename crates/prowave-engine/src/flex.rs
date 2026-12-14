@@ -139,13 +139,21 @@ pub fn warp(input: &[f32], sample_rate: u32, points: &[WarpPoint], mode: FlexMod
     if frames == 0 || out_frames == 0 {
         return Vec::new();
     }
-    // One even stretch of the whole recording (Time Stretch to a length) in Polyphonic mode:
-    // Signalsmith Stretch, which keeps music's pitch and tone better than pieces of WSOLA.
+    // Polyphonic: Signalsmith Stretch in one pass over the whole recording, its speed following
+    // the points. It keeps music's pitch and tone better than pieces of WSOLA, and a pass
+    // without pieces has no joins to click (a region that follows the tempo has a point on
+    // every beat).
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let even = map.len() == 2 && (map[1].src - src_len).abs() < 1e-6;
-        if mode == FlexMode::Polyphonic && even && out_frames != frames {
-            if let Some(out) = signalsmith(input, sr, out_frames) {
+        let moved = map.len() > 2 || out_frames != frames;
+        if mode == FlexMode::Polyphonic && moved {
+            let even = map.len() == 2 && (map[1].src - src_len).abs() < 1e-6;
+            let made = if even {
+                signalsmith(input, sr, out_frames)
+            } else {
+                signalsmith_map(input, sr, &map, out_frames)
+            };
+            if let Some(out) = made {
                 return out;
             }
         }
@@ -167,6 +175,90 @@ fn signalsmith(input: &[f32], sr: f64, out_frames: usize) -> Option<Vec<f32>> {
         .exact(&input[..frames * 2], &mut out)
         .then_some(out)
         .filter(|o| o.iter().all(|x| x.is_finite()))
+}
+
+/// The stereo recording through Signalsmith Stretch in one pass, block by block, each block
+/// given as much of the recording as the map says is heard in it. The start and the end are
+/// handled as the library's own exact stretch handles them (a pre-roll, the first frames
+/// folded back, the rest flushed). None when the result is too short for that.
+#[cfg(not(target_arch = "wasm32"))]
+fn signalsmith_map(
+    input: &[f32],
+    sr: f64,
+    map: &[WarpPoint],
+    out_frames: usize,
+) -> Option<Vec<f32>> {
+    const BLOCK: usize = 256;
+    if sr < 8_000.0 {
+        return None;
+    }
+    let mut stretch = signalsmith_stretch::Stretch::preset_default(2, sr.round() as u32);
+    let (in_lat, out_lat) = (stretch.input_latency(), stretch.output_latency());
+    let src_frames = input.len() / 2;
+    if out_frames < out_lat * 2 || src_frames < in_lat {
+        return None;
+    }
+    // Only sound it can take: real numbers, at speeds a stretcher is made for.
+    let sane = map
+        .windows(2)
+        .all(|w| (0.1..=10.0).contains(&((w[1].src - w[0].src) / (w[1].dst - w[0].dst))));
+    if !sane || !input.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    // The speed of the recording at a moment of the result, and the frame heard there
+    // (before the start: at the first piece's speed).
+    let speed = |dst: f64| -> f64 {
+        let i = map.partition_point(|p| p.dst <= dst).max(1) - 1;
+        match map.get(i + 1) {
+            Some(b) => (b.src - map[i].src) / (b.dst - map[i].dst),
+            None => 1.0,
+        }
+    };
+    let first = speed(0.0);
+    // What comes out at frame `r` is the recording `out_lat` frames of result before what
+    // was last given, less `in_lat`: to hear at `r - out_lat` what the map puts there, give
+    // the recording up to here.
+    let give_to = |r: usize| -> f64 {
+        let o = r as f64 - out_lat as f64;
+        let heard = if o < 0.0 {
+            o * first
+        } else {
+            backward(map, o / sr) * sr
+        };
+        heard + out_lat as f64 * speed(o.max(0.0) / sr) + in_lat as f64
+    };
+    stretch.seek(&input[..in_lat * 2], first);
+    let mut out = vec![0.0f32; out_frames * 2];
+    let mut feed: Vec<f32> = Vec::with_capacity(BLOCK * 8);
+    let mut fed = in_lat as i64;
+    let mut r = 0usize;
+    while r < out_frames {
+        let n = BLOCK.min(out_frames - r);
+        let end = (give_to(r + n).round() as i64).max(fed);
+        feed.clear();
+        for i in fed..end {
+            let (l, rr) = if i as usize >= src_frames {
+                (0.0, 0.0)
+            } else {
+                frame_at(input, i as usize)
+            };
+            feed.push(l);
+            feed.push(rr);
+        }
+        stretch.process(&feed, &mut out[2 * r..2 * (r + n)]);
+        fed = end;
+        r += n;
+    }
+    // The first frames folded back onto themselves, then everything moved up by the delay.
+    for i in 0..out_lat.min(out_frames - out_lat) {
+        for c in 0..2 {
+            out[2 * (i + out_lat) + c] -= out[2 * (out_lat - 1 - i) + c];
+        }
+    }
+    out.copy_within(out_lat * 2.., 0);
+    let tail = (out_frames - out_lat) * 2;
+    stretch.flush(&mut out[tail..]);
+    out.iter().all(|x| x.is_finite()).then_some(out)
 }
 
 fn frame_at(input: &[f32], i: usize) -> (f32, f32) {
@@ -229,9 +321,13 @@ fn varispeed(input: &[f32], sr: f64, map: &[WarpPoint], out_frames: usize) -> Ve
     out
 }
 
+/// Pieces meet over this long (seconds): the end of one fades into the start of the next.
+const PIECE_FADE: f64 = 0.003;
+
 /// Each piece between two points stretched on its own with WSOLA, starting exactly at its
 /// point: the points are usually on the hits, and a hit then lands where it was asked to go
-/// instead of being lost between two windows.
+/// instead of being lost between two windows. A piece goes on a little past its end and fades
+/// into the next one, so the sound has no jump where they meet.
 fn stretch_pieces(
     input: &[f32],
     sr: f64,
@@ -241,6 +337,9 @@ fn stretch_pieces(
 ) -> Vec<f32> {
     let src_frames = input.len() / 2;
     let mut out = vec![0.0f32; out_frames * 2];
+    let fade = (PIECE_FADE * sr) as usize;
+    // The piece before, played on past its end: (the frame it ends at, the frames after).
+    let mut tail: Option<(usize, Vec<f32>)> = None;
     for (k, a) in map.iter().enumerate() {
         let (s0, d0) = ((a.src * sr) as usize, (a.dst * sr) as usize);
         let (s1, d1) = match map.get(k + 1) {
@@ -254,8 +353,25 @@ fn stretch_pieces(
             continue;
         }
         let ratio = (s1 - s0) as f64 / (d1 - d0) as f64;
-        let piece = wsola(&input[2 * s0..], sr, d1 - d0, mode, |t| t * ratio);
-        out[2 * d0..2 * d1].copy_from_slice(&piece[..2 * (d1 - d0)]);
+        let n = d1 - d0;
+        let over = fade.min(out_frames - d1);
+        let piece = wsola(&input[2 * s0..], sr, n + over, mode, |t| t * ratio);
+        out[2 * d0..2 * d1].copy_from_slice(&piece[..2 * n]);
+        if let Some((at, before)) = tail.take() {
+            let m = (before.len() / 2).min(n / 2);
+            if at == d0 && m > 0 {
+                for i in 0..m {
+                    let g = (i as f32 + 0.5) / m as f32;
+                    for c in 0..2 {
+                        let j = 2 * (d0 + i) + c;
+                        out[j] = before[2 * i + c] * (1.0 - g) + out[j] * g;
+                    }
+                }
+            }
+        }
+        if over > 0 {
+            tail = Some((d1, piece[2 * n..2 * (n + over)].to_vec()));
+        }
     }
     out
 }
@@ -329,7 +445,10 @@ fn wsola(
                 continue;
             }
             let (l, r) = frame_at(input, s as usize);
-            let g = hann[i];
+            // The first piece keeps its start whole (it is often a hit, and a join to the
+            // piece before): no fade in, which the evening-out below could not undo for the
+            // first samples.
+            let g = if o == 0 && i < hop { 1.0 } else { hann[i] };
             out[2 * (o + i)] += l * g;
             out[2 * (o + i) + 1] += r * g;
             norm[o + i] += g;
@@ -712,6 +831,87 @@ mod tests {
 
     /// Time Stretch to a length (one marker at the end, Polyphonic): Signalsmith Stretch makes
     /// the result exactly as long as asked, at the same pitch.
+    /// The complaint of 2026-11-28: a region that follows the tempo has a marker on every
+    /// beat, and the stretched sound clicked on each of them.
+    #[test]
+    fn a_marker_on_every_beat_leaves_no_click() {
+        let input = sine(220.0, 4.0);
+        // A 220 Hz sine at half scale steps 0.016 a sample at most; a jump is far larger.
+        let clean = 0.03;
+        // A steady stretch (126 to 110 BPM) with a marker on every beat.
+        let even: Vec<WarpPoint> = (1..=8)
+            .map(|k| WarpPoint {
+                src: f64::from(k) * 0.5,
+                dst: f64::from(k) * 0.5 * 126.0 / 110.0,
+            })
+            .collect();
+        // The beats pulled about, as Fit to Grid does to a drifting recording.
+        let uneven: Vec<WarpPoint> = (1..=8)
+            .map(|k| WarpPoint {
+                src: f64::from(k) * 0.5,
+                dst: f64::from(k) * 0.55 + if k % 2 == 0 { 0.02 } else { -0.02 },
+            })
+            .collect();
+        for mode in [
+            FlexMode::Rhythmic,
+            FlexMode::Monophonic,
+            FlexMode::Polyphonic,
+        ] {
+            for (name, points) in [("even", &even), ("uneven", &uneven)] {
+                let out = warp(&input, SR, points, mode);
+                // Not the last 30 ms, where the recording itself ends.
+                let m = mono(&out);
+                let m = &m[..m.len() - 1_323];
+                let (at, step) = m
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]).abs())
+                    .enumerate()
+                    .fold((0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+                assert!(
+                    step < clean,
+                    "{mode:?} {name}: a step of {step} at {at} of {}",
+                    m.len()
+                );
+                let p = pitch_of(&out[out.len() / 4..out.len() / 4 + 17_640]);
+                assert!((p - 220.0).abs() < 4.0, "{mode:?} {name}: {p} Hz");
+            }
+        }
+    }
+
+    /// Polyphonic's one pass puts each moment where the map says, speed changes and all.
+    #[test]
+    fn the_one_pass_stretch_keeps_time_through_speed_changes() {
+        let hits = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+        let input = clicks_at(&hits, 4.0);
+        let to = |t: f64| {
+            if t <= 2.0 {
+                t * 1.3
+            } else {
+                2.6 + (t - 2.0) * 0.8
+            }
+        };
+        let points: Vec<WarpPoint> = [2.0, 4.0]
+            .iter()
+            .map(|t| WarpPoint {
+                src: *t,
+                dst: to(*t),
+            })
+            .collect();
+        let out = warp(&input, SR, &points, FlexMode::Polyphonic);
+        assert_eq!(out.len() / 2, (to(4.0) * f64::from(SR)).round() as usize);
+        let m = mono(&out);
+        for h in hits {
+            // The loudest moment within 100 ms of where the hit should be.
+            let want = (to(h) * f64::from(SR)) as usize;
+            let (a, b) = (want.saturating_sub(4_410), (want + 4_410).min(m.len()));
+            let at = (a..b)
+                .max_by(|x, y| m[*x].abs().total_cmp(&m[*y].abs()))
+                .unwrap();
+            let off = (at as f64 - want as f64) / f64::from(SR) * 1000.0;
+            assert!(off.abs() < 12.0, "the hit at {h} s is {off:.1} ms off");
+        }
+    }
+
     #[test]
     fn an_even_stretch_is_exact_in_length_and_keeps_the_pitch() {
         let input = sine(440.0, 2.0);

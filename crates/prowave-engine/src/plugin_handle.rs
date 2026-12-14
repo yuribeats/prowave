@@ -149,12 +149,12 @@ impl PluginHandle {
         }
     }
 
-    /// The plug-in's own presets: (number, name). Audio Units' factory presets; none for
-    /// VST 3 (its programs are not read).
+    /// The plug-in's own presets: (number, name). Audio Units' factory presets or VST 3's
+    /// `IUnitInfo` program list.
     pub fn presets(&self) -> Vec<(i32, String)> {
         match self {
             Self::Au(h) => h.factory_presets(),
-            Self::Vst3(_) => Vec::new(),
+            Self::Vst3(h) => h.factory_presets(),
         }
     }
 
@@ -162,7 +162,7 @@ impl PluginHandle {
     pub fn set_preset(&self, number: i32) -> bool {
         match self {
             Self::Au(h) => h.set_factory_preset(number),
-            Self::Vst3(_) => false,
+            Self::Vst3(h) => h.set_factory_preset(number),
         }
     }
 
@@ -170,7 +170,18 @@ impl PluginHandle {
     pub fn preset(&self) -> Option<(i32, String)> {
         match self {
             Self::Au(h) => h.present_preset(),
-            Self::Vst3(_) => None,
+            Self::Vst3(h) => h.present_preset(),
+        }
+    }
+
+    /// Loads a disk preset file (`.aupreset` for AU, `.vstpreset` for VST 3).
+    pub fn load_preset_file(&self, path: &std::path::Path) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        match self {
+            Self::Au(h) => h.set_state(&bytes),
+            Self::Vst3(h) => h.load_vstpreset(&bytes),
         }
     }
 }
@@ -199,6 +210,14 @@ impl PluginWindow {
         match self {
             Self::Au(w) => w.is_open(),
             Self::Vst3(w) => w.is_open(),
+        }
+    }
+
+    /// Whether this plug-in window currently has keyboard/key focus.
+    pub fn is_focused(&self) -> bool {
+        match self {
+            Self::Au(w) => w.is_focused(),
+            Self::Vst3(w) => w.is_focused(),
         }
     }
 

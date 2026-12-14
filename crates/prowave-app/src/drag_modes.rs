@@ -15,6 +15,11 @@
 //!   length; a region dropped in a gap ends where the region after it starts, and the regions
 //!   before it move left by its length, no further than the start of the song.
 //!
+//! MIDI regions never overlap, in any mode (`midi_overlap.rs`): after the mode has done the
+//! above, a MIDI region still under a dropped one is shortened, cut in two or removed. So in
+//! Overlap and X-Fade the dropped MIDI region wins; in No Overlap the earlier of the two is
+//! shortened first, as for audio.
+//!
 //! Resizing, Nudge, the Eraser and deleting a marquee's contents in these modes are in
 //! `shuffle_edit.rs`.
 
@@ -94,6 +99,9 @@ pub(crate) fn drop(
             insert(p, &landed, right);
         }
     }
+    // Whatever the mode, no MIDI region is left on top of another: the landed ones win
+    // (`midi_overlap.rs`). Audio regions overlap as the mode says.
+    let (_, landed) = p.settle_midi_placed(&landed);
     p.song_rev += 1;
     landed
 }
@@ -280,13 +288,29 @@ mod tests {
             places(&p, 0),
             at(&[("A", 1.5, 2.0), ("B", 2.0, 3.0), ("C", 5.0, 6.0)])
         );
-        // Overlap leaves both.
+        // Overlap: MIDI regions never overlap, so the dropped one wins (`midi_overlap.rs`):
+        // B ends where C begins,
         let mut p = project();
         drop_one(&mut p, 2, -10.0, DragMode::Overlap);
         assert_eq!(
             places(&p, 0),
-            at(&[("A", 1.0, 2.0), ("B", 2.0, 3.0), ("C", 2.5, 3.5)])
+            at(&[("A", 1.0, 2.0), ("B", 2.0, 2.5), ("C", 2.5, 3.5)])
         );
+        // and A dropped at bar 1.5 stays whole: B begins where it ends.
+        let mut p = project();
+        drop_one(&mut p, 0, 2.0, DragMode::Overlap);
+        assert_eq!(
+            places(&p, 0),
+            at(&[("A", 1.5, 2.5), ("B", 2.5, 3.0), ("C", 5.0, 6.0)])
+        );
+        // Whatever the mode, no MIDI region is left on another.
+        for mode in DragMode::ALL {
+            for (r, delta) in [(2, -10.0), (0, 2.0), (1, -3.0), (0, 18.0), (2, -16.0)] {
+                let mut p = project();
+                drop_one(&mut p, r, delta, mode);
+                crate::midi_overlap::assert_settled(&p);
+            }
+        }
     }
 
     #[test]

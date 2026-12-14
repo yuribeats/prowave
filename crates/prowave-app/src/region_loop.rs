@@ -47,7 +47,9 @@ pub fn loop_handle(
         }
     }
     if let (true, Some(pt)) = (resp.dragged(), resp.interact_pointer_pos()) {
-        let beats = (snap_pos(beat_of(pt.x)) - end).max(0.0) as f32;
+        // The loop of a MIDI region stops where the next one begins (`midi_overlap.rs`).
+        let room = p.midi_loop_room(at.0, at.1).max(0.0);
+        let beats = (snap_pos(beat_of(pt.x)) - end).max(0.0).min(room) as f32;
         p.tracks[at.0].regions[at.1].params.loop_beats = beats;
     }
     resp.drag_stopped()

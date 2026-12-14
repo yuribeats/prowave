@@ -64,8 +64,12 @@ fn feel_json(f: &Feel) -> Value {
 /// What `rack.get` (and every change here) answers.
 pub(super) fn rack_json(cx: &mut Cx, ti: usize) -> Value {
     let p = &cx.app.project;
-    let st = channel_rack::rack_state(p, ti).unwrap_or_default();
     let ri = channel_rack::find_step_region(p, ti, cx.app.ui.tracks.selected);
+    let st = match ri {
+        Some(ri) => channel_rack::rack_state_in(p, ti, ri),
+        None => channel_rack::rack_state(p, ti),
+    }
+    .unwrap_or_default();
     let region = ri.map(|ri| &p.tracks[ti].regions[ri]);
     let steps = region.map_or(16, |r| {
         ((p.region_len_beats(r) / 0.25).round() as usize).clamp(16, 64)
@@ -233,8 +237,8 @@ fn steps(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }
     let selected = cx.app.ui.tracks.selected;
     let p = &mut cx.app.project;
-    let st: RackState = channel_rack::rack_state(p, ti).unwrap_or_default();
     let ri = channel_rack::step_region(p, ti, selected);
+    let st: RackState = channel_rack::rack_state_in(p, ti, ri).unwrap_or_default();
     let region = &mut p.tracks[ti].regions[ri];
     for k in 0..64 {
         channel_rack::set_step(region, &st, c, k, want.contains(&k));
@@ -377,8 +381,8 @@ fn hit(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     };
     let selected = cx.app.ui.tracks.selected;
     let p = &mut cx.app.project;
-    let st: RackState = channel_rack::rack_state(p, ti).unwrap_or_default();
     let ri = channel_rack::step_region(p, ti, selected);
+    let st: RackState = channel_rack::rack_state_in(p, ti, ri).unwrap_or_default();
     let region = &mut p.tracks[ti].regions[ri];
     channel_rack::set_hit(region, &st, c, cell, on, None);
     // A velocity for a hit there already goes through the pattern it may be part of.
@@ -485,8 +489,8 @@ fn divide(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }
     let selected = cx.app.ui.tracks.selected;
     let p = &mut cx.app.project;
-    let st: RackState = channel_rack::rack_state(p, ti).unwrap_or_default();
     let ri = channel_rack::step_region(p, ti, selected);
+    let st: RackState = channel_rack::rack_state_in(p, ti, ri).unwrap_or_default();
     channel_rack::divide_step(
         &mut p.tracks[ti].regions[ri],
         &st,

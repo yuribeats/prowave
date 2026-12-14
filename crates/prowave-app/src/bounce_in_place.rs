@@ -13,6 +13,13 @@
 //!   would be heard twice); it is offered only when every region is on an audio track.
 //! - Source (New Track): Leave, Mute or Delete the regions; for Tracks in Place, Leave or Mute
 //!   the track.
+//! - Tracks in Place while Cycle is on bounces the cycle range only (the rule of Bounce >
+//!   Project or Section, `bounce::default_range`): the file runs from the left locator to
+//!   the right one (and its tail), and the new region starts at the left locator. Mute then
+//!   does not mute the track, which would silence what is outside the range and is not in
+//!   the file: the track's regions are cut at the locators and the pieces inside are muted
+//!   (see [`mute_inside`]). Regions in Place, Join and Convert are bounded by their regions
+//!   and do not look at the cycle.
 //! - Include Audio Tail (on by default): the file goes on while the effects still ring.
 //! - Volume/Pan Automation: Copy (Logic's default) leaves the fader, pan, their automation and
 //!   the VCA out of the file and gives them to the new track; Include puts them in the file
@@ -42,7 +49,7 @@ pub enum What {
     /// File > Bounce > Regions in Place… (Control-B).
     Regions,
     /// File > Bounce > Tracks in Place… (Control-Command-B): every region of the selected
-    /// track.
+    /// track; while Cycle is on, what of them lies in the cycle range ([`cycle_range`]).
     Tracks,
     /// Edit > Join (Command-J) on audio regions that are not consecutive pieces of one file.
     Join,
@@ -172,6 +179,14 @@ pub fn pieces_of(p: &Project, what: What, sel: &[(usize, usize)]) -> Vec<(usize,
     out
 }
 
+/// The range a bounce of `what` is held to instead of its regions' span: the cycle range for
+/// Tracks in Place while Cycle is on, as the project's bounce (`bounce::default_range`).
+/// `None`: from the first region's start to the last one's end.
+pub fn cycle_range(p: &Project, what: What) -> Option<(f64, f64)> {
+    (what == What::Tracks && p.cycle && p.cycle_end > p.cycle_start && p.cycle_start >= 0.0)
+        .then_some((p.cycle_start, p.cycle_end))
+}
+
 /// Whether Replace can be offered: every track bounced is an audio track.
 pub fn can_replace(p: &Project, pieces: &[(usize, Vec<usize>)]) -> bool {
     !pieces.is_empty()
@@ -246,6 +261,8 @@ pub struct Done {
 pub struct Run {
     what: What,
     options: Options,
+    /// The cycle range the bounce is held to ([`cycle_range`], taken when it started).
+    range: Option<(f64, f64)>,
     pieces: Vec<Piece>,
     at: usize,
     job: Option<Job>,
@@ -268,6 +285,7 @@ impl Run {
             return Err("Replace works on audio tracks only".into());
         }
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let range = cycle_range(p, req.what);
         let mut pieces: Vec<Piece> = Vec::new();
         let mut taken = Vec::new();
         for (t, rs) in &req.pieces {
@@ -288,6 +306,16 @@ impl Run {
             if to <= from {
                 return Err("the regions have no length".into());
             }
+            // Held to the cycle range: the file is the range, wherever the regions lie in it.
+            let (from, to, start_bar) = match range {
+                Some((l, r)) => {
+                    if from >= r - EDGE || to <= l + EDGE {
+                        return Err("the track has no region in the cycle range".into());
+                    }
+                    (l, r, p.beats_to_bar(l) as f32 + 1.0)
+                }
+                None => (from, to, start_bar),
+            };
             let stem = match req.what {
                 What::Convert => bounce::file_safe(if regions[0].name.trim().is_empty() {
                     &track.name
@@ -313,6 +341,7 @@ impl Run {
         let mut run = Self {
             what: req.what,
             options: req.options.clone(),
+            range,
             pieces,
             at: 0,
             job: None,
@@ -345,6 +374,11 @@ impl Run {
     /// What is bounced.
     pub fn what(&self) -> What {
         self.what
+    }
+
+    /// Whether the bounce is held to the cycle range.
+    pub fn in_cycle(&self) -> bool {
+        self.range.is_some()
     }
 
     /// The bounce of piece `i`.
@@ -549,7 +583,10 @@ impl Run {
             }
             match (self.what, self.options.source) {
                 (_, Source::Leave) => {}
-                (What::Tracks, _) => p.tracks[t].mute = true,
+                (What::Tracks, _) => match self.range {
+                    Some((l, r)) => mute_inside(p, t, l, r),
+                    None => p.tracks[t].mute = true,
+                },
                 (_, Source::Mute) => {
                     for &r in &piece.regions {
                         p.tracks[t].regions[r].params.mute = true;
@@ -576,6 +613,42 @@ impl Run {
                 ..Report::default()
             },
         })
+    }
+}
+
+/// As close as two places in quarter notes need be to count as one (a region's bar is kept
+/// as an `f32`).
+const EDGE: f64 = 1.0e-3;
+
+/// Mute, for a track bounced over the range `from..to` only (quarter notes): the regions of
+/// track `t` are cut at both ends of the range and the pieces inside it are muted, so the
+/// bounce plays in their place and what is outside the range is heard as before. A region
+/// that cannot be cut where the range ends (a take folder, a Pattern or Drummer region,
+/// reversed audio, a region that loops) and reaches out of the range is left as it is: it
+/// goes on playing, also under the bounce.
+fn mute_inside(p: &mut Project, t: usize, from: f64, to: f64) {
+    // From the last region down: a cut puts the right piece after the left one.
+    for i in (0..p.tracks[t].regions.len()).rev() {
+        // A loop would repeat the right piece only.
+        if p.tracks[t].regions[i].params.loop_beats > 0.0 {
+            continue;
+        }
+        // The later cut first: the left piece keeps index `i` for the earlier one.
+        for c in [to, from] {
+            if p.can_split_region(t, i, c) {
+                p.split_region(t, i, c);
+            }
+        }
+    }
+    let inside: Vec<bool> = p.tracks[t]
+        .regions
+        .iter()
+        .map(|r| p.region_start_beats(r) >= from - EDGE && p.region_loop_end_beats(r) <= to + EDGE)
+        .collect();
+    for (r, inside) in p.tracks[t].regions.iter_mut().zip(inside) {
+        if inside {
+            r.params.mute = true;
+        }
     }
 }
 

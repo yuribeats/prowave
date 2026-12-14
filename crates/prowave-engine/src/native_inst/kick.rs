@@ -53,7 +53,7 @@ pub static PARAMS: [NativeParam; COUNT] = [
     NativeParam::knob("Frequency Slope", 1, 1000, 60, ""),
     NativeParam::choice("Start from Note", 0, 1, &["Off", "On"]),
     NativeParam::choice("End to Note", 0, 0, &["Off", "On"]),
-    NativeParam::knob("Level", -48, 12, -6, "dB"),
+    NativeParam::knob("Level", -48, 12, -11, "dB"),
 ];
 
 pub fn value_text(k: usize, v: i32) -> String {

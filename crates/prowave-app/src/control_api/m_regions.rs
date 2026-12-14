@@ -30,6 +30,71 @@ fn region_get(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     ))
 }
 
+/// What keeping MIDI regions off each other did (`midi_overlap.rs`), for a method's result:
+/// the selection follows its regions, and each change is listed with the ids the regions have
+/// now. Call with the ids matched to the project as it was before the settling.
+fn overlaps_json(cx: &mut Cx, done: &crate::midi_overlap::Settled) -> Value {
+    done.follow_selection(&mut cx.app.ui.tracks);
+    cx.core.ids.reconcile(&cx.app.project);
+    let (pr, ids) = (&cx.app.project, &cx.core.ids);
+    Value::Array(
+        done.changes
+            .iter()
+            .map(|c| {
+                json!({
+                    "what": c.kind.name(),
+                    "name": c.name,
+                    "track": ids.track_id(c.track),
+                    "was": {
+                        "start_beat": round6(c.was.0),
+                        "end_beat": round6(c.was.1),
+                        "start_bar": round6(pr.beats_to_bar(c.was.0) + 1.0),
+                        "end_bar": round6(pr.beats_to_bar(c.was.1) + 1.0),
+                    },
+                    "notes_removed": c.notes_removed,
+                    "regions": c.now.iter().map(|&r| ids.region_id(c.track, r)).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// After a method placed, resized or looped MIDI region `ri` of track `ti`: the regions under
+/// it give way (the placed one wins). Returns where the region is now and what was done.
+fn settle_placed(cx: &mut Cx, placed: &[(usize, usize)]) -> (Vec<(usize, usize)>, Value) {
+    // The placed regions get their ids before anything around them changes.
+    cx.core.ids.reconcile(&cx.app.project);
+    let (done, now) = cx.app.project.settle_midi_placed(placed);
+    let report = overlaps_json(cx, &done);
+    (now, report)
+}
+
+/// `out` (a region as region.get gives it) with `overlaps`.
+fn with_overlaps(mut out: Value, overlaps: Value) -> Value {
+    if let Some(o) = out.as_object_mut() {
+        o.insert("overlaps".into(), overlaps);
+    }
+    out
+}
+
+/// The region as a method's result after it was placed: settled, with `overlaps`.
+fn placed_out(cx: &mut Cx, ti: usize, ri: usize) -> Value {
+    let (now, overlaps) = settle_placed(cx, &[(ti, ri)]);
+    let (ti, ri) = now.first().copied().unwrap_or((ti, ri));
+    with_overlaps(region_out(cx, ti, ri, false), overlaps)
+}
+
+/// The region as a method's result after its end was moved (or its loop set): as
+/// [`placed_out`], but a region that ran into a take folder, a Pattern or a Drummer region
+/// ends where that one begins instead of moving behind it.
+fn resized_out(cx: &mut Cx, ti: usize, ri: usize) -> Value {
+    cx.core.ids.reconcile(&cx.app.project);
+    let done = cx.app.project.settle_midi_resized(ti, ri);
+    let overlaps = overlaps_json(cx, &done);
+    let ri = done.follow(ti, ri).unwrap_or(ri);
+    with_overlaps(region_out(cx, ti, ri, false), overlaps)
+}
+
 /// A length given as `length_bars` or `length_beats`, in quarter notes from `start`.
 fn length_beats(pr: &Project, params: &P, start: f64) -> Result<Option<f64>, RpcError> {
     if let Some(bars) = params.f64("length_bars") {
@@ -190,7 +255,7 @@ fn region_create(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
         cx.app.ui.tracks.select_only(ti, ri);
     }
     cx.ctx.request_repaint();
-    ok(region_out(cx, ti, ri, false))
+    ok(placed_out(cx, ti, ri))
 }
 
 /// A MIDI region with notes of its own (not a take folder, a Pattern or a Drummer region,
@@ -252,7 +317,8 @@ fn region_notes(cx: &mut Cx, params: &P, append: bool) -> Result<Reply, RpcError
     }
     pr.song_rev += 1;
     cx.ctx.request_repaint();
-    let mut out = region_out(cx, ti, ri, false);
+    // A region that grew over the next one wins over it.
+    let mut out = resized_out(cx, ti, ri);
     if let Some(o) = out.as_object_mut() {
         o.insert("grown".into(), grown.into());
     }
@@ -307,13 +373,17 @@ fn drop_region(cx: &mut Cx, params: &P, copy: bool) -> Result<Reply, RpcError> {
         copy,
         xfade,
     );
+    if landed.is_empty() {
+        return Err(RpcError::failed("the region could not be put there"));
+    }
+    cx.app.ui.tracks.select_many(&landed);
+    let (landed, overlaps) = settle_placed(cx, &landed);
     let Some(&(lt, lr)) = landed.first() else {
         return Err(RpcError::failed("the region could not be put there"));
     };
-    cx.app.ui.tracks.select_many(&landed);
     cx.app.project.selected_track = lt;
     cx.ctx.request_repaint();
-    ok(region_out(cx, lt, lr, false))
+    ok(with_overlaps(region_out(cx, lt, lr, false), overlaps))
 }
 
 fn region_move(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
@@ -352,7 +422,7 @@ fn region_resize(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }
     set_length(pr, ti, ri, len);
     cx.ctx.request_repaint();
-    ok(region_out(cx, ti, ri, false))
+    ok(resized_out(cx, ti, ri))
 }
 
 fn region_split(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
@@ -409,12 +479,26 @@ fn region_join(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
             "These regions cannot be joined: Edit > Join takes two or more plain MIDI regions (or audio regions cut from one file, next to each other) on one track",
         ));
     }
+    let before: Vec<usize> = cx
+        .app
+        .project
+        .tracks
+        .iter()
+        .map(|t| t.regions.len())
+        .collect();
     crate::region_edit::join_selected(&mut cx.app.project, &mut cx.app.ui.tracks);
     cx.ctx.request_repaint();
     let Some((ti, ri)) = cx.app.ui.tracks.selected else {
         return ok(json!({"joined": true}));
     };
-    ok(region_out(cx, ti, ri, false))
+    // MIDI regions that lay between the joined ones were merged in too.
+    let joined = picked.iter().filter(|x| x.0 == ti).count();
+    let also = (before[ti] + 1).saturating_sub(cx.app.project.tracks[ti].regions.len() + joined);
+    let mut out = region_out(cx, ti, ri, false);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("also_merged".into(), also.into());
+    }
+    ok(out)
 }
 
 fn region_delete(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
@@ -488,7 +572,8 @@ fn region_set(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }
     pr.song_rev += 1;
     cx.ctx.request_repaint();
-    ok(region_out(cx, ti, ri, false))
+    // A loop stops where the next MIDI region begins.
+    ok(resized_out(cx, ti, ri))
 }
 
 fn region_loop(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
@@ -521,7 +606,8 @@ fn region_loop(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     pr.tracks[ti].regions[ri].params.loop_beats = beats.clamp(0.0, most) as f32;
     pr.song_rev += 1;
     cx.ctx.request_repaint();
-    ok(region_out(cx, ti, ri, false))
+    // A loop stops where the next MIDI region begins.
+    ok(resized_out(cx, ti, ri))
 }
 
 // ------------------------------------------------------------------ files in and out
@@ -873,7 +959,7 @@ pub fn methods() -> Vec<Method> {
             vec![region(), p("notes", Ty::Bool, "include a MIDI region's notes (default true)")],
             "{id, track, name, kind: midi|audio|pattern|drummer, start_bar, length_bars, start_beat, length_beats, start_seconds, mute, loop_beats, and for MIDI: transpose, velocity_offset, quantize_beats, note_count, take_folder, notes: [{pitch, start, length, velocity, mute?, lyric?}]; for audio: audio: {file, file_seconds, sample_rate, channels, flex, offset_seconds, gain_db, fade_in_beats, fade_out_beats, reverse}}",
             region_get),
-        m("region.create", "Makes a MIDI region on a track, empty or with notes.",
+        m("region.create", "Makes a MIDI region on a track, empty or with notes. No MIDI region lies on another: the new one wins, and a MIDI region under it is shortened, cut in two or removed (a take folder, Pattern or Drummer region is not cut: the new region goes to the next free place after it).",
             vec![
                 p("track", Ty::Any, "the track: id, name or number").req(),
                 bar, position, seconds, beat,
@@ -883,39 +969,39 @@ pub fn methods() -> Vec<Method> {
                 p("notes", Ty::Arr, notes_desc),
                 p("select", Ty::Bool, "select it, so the editors show it (default true)"),
             ],
-            "the new region as region.get gives it, without its notes", region_create).changes(),
+            "the new region as region.get gives it, without its notes, with overlaps: overlaps lists what was done to the MIDI regions it landed on: [{what: trimmed|split|removed|merged|moved|loop_cut, name, track, was: {start_beat, end_beat, start_bar, end_bar}, notes_removed, regions: [their ids now]}]", region_create).changes(),
         m("region.notes.set", "Replaces all the notes of a MIDI region.",
             vec![region(), p("notes", Ty::Arr, notes_desc).req(), p("grow", Ty::Bool, "lengthen the region to the bar that holds the last note (default true)")],
-            "the region, with grown", region_notes_set).changes(),
+            "the region, with grown and overlaps (as region.create gives it: a region that grew over the next MIDI region wins over it)", region_notes_set).changes(),
         m("region.notes.add", "Adds notes to a MIDI region, keeping the ones it has.",
             vec![region(), p("notes", Ty::Arr, notes_desc).req(), p("grow", Ty::Bool, "lengthen the region to the bar that holds the last note (default true)")],
-            "the region, with grown", region_notes_add).changes(),
-        m("region.move", "Moves a region in time and/or to another track, as dragging it does (its automation goes along when the app is set to move it with regions).",
+            "the region, with grown and overlaps (as region.create gives it)", region_notes_add).changes(),
+        m("region.move", "Moves a region in time and/or to another track, as dragging it does (its automation goes along when the app is set to move it with regions). A MIDI region wins over the MIDI regions it lands on, which are shortened, cut in two or removed; a loop it lands in stops where it begins.",
             vec![region(), bar, position, seconds, beat, p("track", Ty::Any, "the track to move it to (default: it stays on its track)"), p("crossfade", Ty::Bool, "audio: crossfade with a region it lands on")],
-            "the region where it is now", region_move).changes(),
-        m("region.copy", "Copies a region to another place and/or track, as Option-dragging it does.",
+            "the region where it is now, with overlaps (as region.create gives it)", region_move).changes(),
+        m("region.copy", "Copies a region to another place and/or track, as Option-dragging it does. A MIDI copy wins over the MIDI regions it lands on, as with region.move.",
             vec![region(), bar, position, seconds, beat, p("track", Ty::Any, "the track the copy goes on (default: the region's own)"), p("crossfade", Ty::Bool, "audio: crossfade with a region it lands on")],
-            "the copy", region_copy).changes(),
-        m("region.resize", "Changes a region's length, as dragging its right edge does.",
+            "the copy, with overlaps (as region.create gives it)", region_copy).changes(),
+        m("region.resize", "Changes a region's length, as dragging its right edge does. A MIDI region lengthened over the next one wins over it.",
             vec![
                 region(),
                 p("length_bars", Ty::Num, "the new length in bars").unit("bars").range(0.0, 100_000.0),
                 p("length_beats", Ty::Num, "or in quarter notes").unit("quarter notes").range(0.0, 1.0e7),
                 end_bar, end_position, end_seconds, end_beat,
             ],
-            "the region", region_resize).changes(),
+            "the region, with overlaps (as region.create gives it; lengthened into a take folder, Pattern or Drummer region it ends where that one begins)", region_resize).changes(),
         m("region.split", "Cuts a region in two at a place (the Scissors tool).",
             vec![region(), bar, position, seconds, beat], "{left, right}", region_split).changes(),
-        m("region.join", "Joins regions of one track into one (Edit > Join).",
-            vec![p("regions", Ty::Arr, "the regions to join: ids or names").req()], "the joined region", region_join).changes(),
-        m("region.loop", "Loops a region: it plays again and again after its end.",
+        m("region.join", "Joins regions of one track into one (Edit > Join). A MIDI region that lay between the joined ones is merged in with its notes.",
+            vec![p("regions", Ty::Arr, "the regions to join: ids or names").req()], "the joined region, with also_merged: how many regions between the joined ones went into it", region_join).changes(),
+        m("region.loop", "Loops a region: it plays again and again after its end. The loop of a MIDI region stops where the next MIDI region of its track begins.",
             vec![
                 region(),
                 p("repeats", Ty::Num, "how many times it plays again after the first").range(0.0, 4096.0),
                 end_bar, end_position, end_seconds, end_beat,
                 p("off", Ty::Bool, "true: no loop"),
             ],
-            "the region; loop_beats is how long the loop runs after the region's end", region_loop).changes(),
+            "the region; loop_beats is how long the loop runs after the region's end (shortened to the next MIDI region: overlaps then has a loop_cut)", region_loop).changes(),
         m("region.set", "Sets a region's name, mute and Region Inspector values.",
             vec![
                 region(),
@@ -930,7 +1016,7 @@ pub fn methods() -> Vec<Method> {
                 p("fade_out_beats", Ty::Num, "audio: fade out").unit("quarter notes").range(0.0, 1.0e6),
                 p("reverse", Ty::Bool, "audio: play it backwards"),
             ],
-            "the region", region_set).changes(),
+            "the region, with overlaps (a MIDI region's loop stops at the next MIDI region)", region_set).changes(),
         m("region.delete", "Deletes a region.",
             vec![region()], "{deleted, name}", region_delete).changes(),
         m("region.fit_to_grid", "Fits an audio region to the grid where it is (Region menu > Flex Time > Fit to Grid). It sets the project's tempo when it is the project's only audio.",

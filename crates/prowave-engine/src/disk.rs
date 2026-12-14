@@ -7,6 +7,7 @@
 //! data is discarded without any locking.
 use crate::core::{AudioClip, ClipEdit};
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +38,17 @@ const PREFETCH_BUDGET_BLOCKS: usize = 1024;
 pub fn ring_blocks_for(clips: usize) -> usize {
     (PREFETCH_BUDGET_BLOCKS / clips.max(1)).clamp(RING_BLOCKS, RING_BLOCKS_MAX)
 }
+/// Blocks kept ready of the place a clip plays at the cycle start, for the moment the cycle
+/// wraps (the clip's "loop head"): what the smallest ring holds, ~170 ms at 48 kHz. The disk
+/// thread has that long to deliver what follows them.
+pub const HEAD_BLOCKS: usize = 8;
+/// The frame of a loop-head request that asks for nothing.
+const NO_HEAD: u64 = 0x0000_FFFF_FFFF_FFFF;
 const BLOCKS_PER_SERVICE: usize = 8;
+/// Loop heads read in one pass over the clips: a cycle locator dragged while the song plays
+/// asks for every clip's head again and again, and reading them must not keep the playing
+/// clips waiting for their blocks.
+const HEADS_PER_PASS: usize = 4;
 /// How long a clip with nothing to read lets a memory-mapped file go for.
 const RELEASE_AFTER: Duration = Duration::from_secs(1);
 // Imports must not drain an unbounded queue before active clips get a refill.
@@ -74,14 +85,35 @@ pub struct Block {
 }
 
 /// Audio-thread -> disk-thread seek request, packed as `gen << 48 | frame`.
-#[derive(Default)]
 pub struct ClipShared {
     request: AtomicU64,
+    /// The loop head asked for, packed the same way; frame [`NO_HEAD`]: none.
+    head: AtomicU64,
     /// The disk thread cannot read the clip's file: no block will come.
     failed: std::sync::atomic::AtomicBool,
 }
 
+impl Default for ClipShared {
+    fn default() -> Self {
+        Self {
+            request: AtomicU64::new(0),
+            head: AtomicU64::new(NO_HEAD),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 impl ClipShared {
+    /// Asks for the blocks from `frame` on to be read into the clip's loop-head ring, marked
+    /// `gen`; `None` asks for none. They are read once for each request.
+    pub fn request_head(&self, gen: u16, frame: Option<u64>) {
+        let frame = frame.map_or(NO_HEAD, |f| f.min(NO_HEAD - 1));
+        self.head
+            .store(((gen as u64) << 48) | frame, Ordering::Release);
+    }
+    fn load_head(&self) -> u64 {
+        self.head.load(Ordering::Acquire)
+    }
     pub fn request(&self, gen: u16, frame: u64) {
         self.request.store(
             ((gen as u64) << 48) | (frame & 0x0000_FFFF_FFFF_FFFF),
@@ -134,6 +166,28 @@ impl From<SymError> for AudioError {
     fn from(e: SymError) -> Self {
         Self::Decode(e.to_string())
     }
+}
+
+/// A rack sample is read once, before playback. Use ordinary file reads so a
+/// removable drive going away yields a load error instead of a fault while
+/// accessing a mapped file. The streaming paths keep their existing reader.
+pub(crate) fn read_rack_sample(path: &Path) -> Result<(u32, Vec<f32>), AudioError> {
+    let mut src = Source::probe(path)?;
+    let rate = src.sample_rate;
+    let limit = (crate::analysis::MAX_SECONDS * f64::from(rate)) as usize;
+    let mut out = Vec::new();
+    while out.len() < limit * 2 && src.next_stereo(&mut out)? {}
+    out.truncate(limit * 2);
+    let frames = out.len() / 2;
+    // The WAV decoder treats an unexpected end of file as normal EOF. WAV
+    // declares its frame count. Other formats can include padding in theirs.
+    let wav = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"));
+    if frames == 0 || (wav && frames < limit && (frames as u64) < src.frames) {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok((rate, out))
 }
 
 /// Metadata of an audio file on disk (WAV, AIFF, FLAC).
@@ -593,6 +647,8 @@ enum Msg {
     Register {
         file: AudioFile,
         producer: Producer<Block>,
+        /// The clip's loop-head ring.
+        head: Producer<Block>,
         shared: Arc<ClipShared>,
         out_rate: u32,
         out_len: u64,
@@ -626,9 +682,67 @@ struct Stream {
     reverse: bool,
     /// Where the region starts in the file, in output frames.
     offset: u64,
+    head: HeadFeed,
+}
+
+/// The disk thread's side of a clip's loop head: the blocks at the cycle start, read once
+/// when the audio thread asks for them and handed over through a ring of their own.
+struct HeadFeed {
+    producer: Producer<Block>,
+    /// The request ([`ClipShared::load_head`]) that was read last.
+    seen: u64,
+    /// Blocks read and not yet in the ring (it was full of an earlier request's blocks).
+    pending: VecDeque<Block>,
+}
+
+impl HeadFeed {
+    fn new(producer: Producer<Block>) -> Self {
+        Self {
+            producer,
+            seen: NO_HEAD,
+            pending: VecDeque::new(),
+        }
+    }
 }
 
 impl Stream {
+    /// Reads the loop head when a new one is asked for and puts it in its ring. The stream
+    /// goes on afterwards where it was. `reads` is how many heads may still be read in this
+    /// pass. Returns whether anything was done.
+    fn service_head(&mut self, reads: &mut usize) -> bool {
+        let mut worked = false;
+        let asked = self.shared.load_head();
+        if asked != self.head.seen && *reads > 0 {
+            *reads -= 1;
+            self.head.seen = asked;
+            self.head.pending.clear();
+            let (gen, frame) = ((asked >> 48) as u16, asked & NO_HEAD);
+            if frame < self.out_len {
+                let resume = self.out_frame;
+                self.seek_out(frame);
+                for _ in 0..HEAD_BLOCKS {
+                    if self.out_frame >= self.out_len {
+                        break;
+                    }
+                    let block = self.fill_block(gen);
+                    self.head.pending.push_back(block);
+                }
+                self.seek_out(resume);
+            }
+            worked = true;
+        }
+        while self.head.producer.slots() > 0 {
+            let Some(block) = self.head.pending.pop_front() else {
+                break;
+            };
+            if self.head.producer.push(block).is_err() {
+                break;
+            }
+            worked = true;
+        }
+        worked
+    }
+
     fn seek_out(&mut self, frame: u64) {
         self.out_frame = frame.min(self.out_len);
         let s = ((self.out_frame + self.offset) as f64 * self.ratio) as u64;
@@ -736,7 +850,14 @@ impl Stream {
         block
     }
 
+    #[cfg(test)]
     fn service(&mut self) -> Progress {
+        let mut head_reads = usize::MAX;
+        self.service_with(&mut head_reads)
+    }
+
+    /// One turn of the disk thread for this clip. `head_reads`: see [`HEADS_PER_PASS`].
+    fn service_with(&mut self, head_reads: &mut usize) -> Progress {
         if self.producer.is_abandoned() {
             return Progress::Gone;
         }
@@ -746,7 +867,7 @@ impl Stream {
             self.gen = Some(gen);
             self.seek_out(frame);
         }
-        let mut worked = false;
+        let mut worked = self.service_head(head_reads);
         for _ in 0..BLOCKS_PER_SERVICE {
             if self.producer.slots() == 0 || self.out_frame >= self.out_len {
                 break;
@@ -833,11 +954,13 @@ impl DiskThread {
         }
         let ring_blocks = ring_blocks.clamp(RING_BLOCKS, RING_BLOCKS_MAX);
         let (producer, consumer): (Producer<Block>, Consumer<Block>) = RingBuffer::new(ring_blocks);
+        let (head, head_rx) = RingBuffer::new(HEAD_BLOCKS);
         let shared = Arc::new(ClipShared::default());
         shared.request(0, 0);
         let msg = Msg::Register {
             file: file.clone(),
             producer,
+            head,
             shared: shared.clone(),
             out_rate,
             out_len,
@@ -848,7 +971,7 @@ impl DiskThread {
             tracing::error!("disk thread is not running");
             shared.fail();
         }
-        AudioClip::new(track, start_beat, out_len, edit, consumer, shared)
+        AudioClip::new(track, start_beat, out_len, edit, consumer, shared).with_head(head_rx)
     }
 }
 
@@ -867,6 +990,7 @@ fn handle(msg: Msg, streams: &mut Vec<Stream>) -> bool {
         Msg::Register {
             file,
             producer,
+            head,
             shared,
             out_rate,
             out_len,
@@ -893,6 +1017,7 @@ fn handle(msg: Msg, streams: &mut Vec<Stream>) -> bool {
                     eof: false,
                     reverse: edit.reverse,
                     offset,
+                    head: HeadFeed::new(head),
                 }),
                 Err(e) => tracing::error!("cannot open {}: {e}", file.path.display()),
             }
@@ -936,7 +1061,8 @@ fn run(rx: mpsc::Receiver<Msg>) {
             return;
         }
         let mut any = false;
-        streams.retain_mut(|s| match s.service() {
+        let mut head_reads = HEADS_PER_PASS;
+        streams.retain_mut(|s| match s.service_with(&mut head_reads) {
             Progress::Gone => false,
             Progress::Worked => {
                 any = true;
@@ -1013,6 +1139,7 @@ mod tests {
             tx.send(Msg::Register {
                 file: file.clone(),
                 producer,
+                head: RingBuffer::new(HEAD_BLOCKS).0,
                 shared: Arc::new(ClipShared::default()),
                 out_rate: SRC_RATE,
                 out_len: file.frames,
@@ -1049,6 +1176,7 @@ mod tests {
                 out_len: file.frames,
                 file,
                 producer,
+                head: RingBuffer::new(HEAD_BLOCKS).0,
                 shared: Arc::new(ClipShared::default()),
                 out_rate: SRC_RATE,
                 edit: ClipEdit::default(),
@@ -1262,6 +1390,7 @@ mod tests {
                 src: Source::open(&path).unwrap(),
                 idle_since: None,
                 producer,
+                head: HeadFeed::new(RingBuffer::new(HEAD_BLOCKS).0),
                 shared: Arc::new(ClipShared::default()),
                 ratio,
                 out_len,
@@ -1538,6 +1667,38 @@ mod tests {
     }
 
     #[test]
+    fn a_rack_sample_must_be_complete_and_reads_keep_the_original_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_pcm(
+            dir.path(),
+            "kit.wav",
+            Container::Wav,
+            16,
+            false,
+            2,
+            44_100,
+            20_000,
+        );
+        let original = AudioFile::open(&path).unwrap().read_stereo().unwrap();
+        let load = || crate::sample_rack::load(&path, 44_100);
+        assert_eq!(load().unwrap(), original);
+        // Simulate an interrupted transfer without touching an external drive.
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+        assert!(
+            load().is_err(),
+            "part of a sample was accepted as a whole one"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
     fn mapped_pcm_gives_exactly_the_samples_the_decoder_does() {
         let dir = tempfile::tempdir().unwrap();
         // 10 000 frames: more than two chunks of the map, and a short last one.
@@ -1591,6 +1752,12 @@ mod tests {
             assert!(decoded.frames >= mapped.frames, "{what}");
             let (a, b) = (read_all(&mut mapped), read_all(&mut decoded));
             assert_eq!(a.len(), frames * 2, "{what}: length");
+            let rack = crate::sample_rack::load(&path, rate).unwrap();
+            assert_eq!(rack.len(), a.len(), "{what}: rack length");
+            assert!(
+                rack.iter().zip(&a).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{what}: rack samples differ"
+            );
             assert!(b.len() >= a.len(), "{what}: the decoder's length");
             if let Some(i) = (0..a.len()).find(|&i| a[i].to_bits() != b[i].to_bits()) {
                 panic!("{what}: sample {i} is {} mapped and {} decoded", a[i], b[i]);
@@ -1682,6 +1849,7 @@ mod tests {
             src,
             idle_since: None,
             producer,
+            head: HeadFeed::new(RingBuffer::new(HEAD_BLOCKS).0),
             shared: Arc::new(ClipShared::default()),
             gen: None,
             out_frame: 0,

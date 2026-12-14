@@ -32,6 +32,7 @@ use crate::kit_files::Kit;
 use crate::kit_library::{
     self, Filter, Index, KitEntry, KitList, Opened, ScanJob, ScanMsg, Settings,
 };
+use crate::kit_swap::ClassKit;
 use crate::midi_monitor::hw_utilities as hu;
 use crate::model::Project;
 use crate::theme::{self, Face};
@@ -132,6 +133,21 @@ pub struct KitBrowser {
     /// The kit list read from `settings.kit_list`, or why it could not be.
     pub list: Option<Result<Arc<KitList>, String>>,
     list_rx: Option<Receiver<Result<KitList, String>>>,
+    /// The kits last found for a channel's Other Kits menu, and the search still running.
+    swap: Option<(SwapKey, u64, Arc<Vec<ClassKit>>)>,
+    swap_job: Option<SwapJob>,
+}
+
+/// What a channel's Other Kits menu lists: the drum class and the rack's own kit folder.
+type SwapKey = (DrumClass, Option<PathBuf>);
+
+/// A search for the kits of a channel's Other Kits menu, on its own thread: what it looks
+/// for, the index's revision it started from, its answer, and the flag that gives it up.
+struct SwapJob {
+    key: SwapKey,
+    rev: u64,
+    rx: Receiver<crate::kit_swap::Found>,
+    stop: Arc<AtomicBool>,
 }
 
 impl KitBrowser {
@@ -480,6 +496,110 @@ impl KitBrowser {
             &self.settings.default_kit,
         )
         .len()
+    }
+
+    /// The kits a swap looks through for a rack whose kit is in folder `current`, best first
+    /// (see [`crate::kit_swap::kits_in_order`]), and whether they are the kit list's.
+    pub fn swap_kits(&self, current: Option<&Path>) -> (Vec<KitEntry>, bool) {
+        crate::kit_swap::kits_in_order(
+            &self.index,
+            &self.settings.favorites,
+            self.list_active(),
+            current,
+        )
+    }
+
+    /// The other kits' samples of drum class `class`, a kit a line, for the menu of a channel
+    /// of a rack whose kit is in folder `current`. They are found on another thread from the
+    /// kept listings: `None` until they are (ask again on a later frame), and what was found
+    /// before goes on being given while the index changes under it.
+    pub fn class_kits(
+        &mut self,
+        class: DrumClass,
+        current: Option<&Path>,
+    ) -> Option<Arc<Vec<ClassKit>>> {
+        self.start();
+        self.poll();
+        let key: SwapKey = (class, current.map(Path::to_path_buf));
+        if let Some(job) = self.swap_job.take() {
+            match job.rx.try_recv() {
+                Ok(found) => self.swap = Some((job.key, job.rev, Arc::new(found.kits))),
+                Err(TryRecvError::Empty) => self.swap_job = Some(job),
+                // The thread ended without an answer: nothing, rather than asking for ever.
+                Err(TryRecvError::Disconnected) => {
+                    if !job.stop.load(Ordering::Relaxed) {
+                        self.swap = Some((job.key, job.rev, Arc::new(Vec::new())));
+                    }
+                }
+            }
+        }
+        let fresh = self
+            .swap
+            .as_ref()
+            .is_some_and(|(k, rev, _)| *k == key && *rev == self.rev);
+        let running = self.swap_job.as_ref().is_some_and(|j| j.key == key);
+        if !fresh && !running {
+            if let Some(job) = self.swap_job.take() {
+                job.stop.store(true, Ordering::Relaxed);
+            }
+            let (kits, _) = self.swap_kits(current);
+            let dir = self.data.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("kit-swap".into())
+                .spawn(move || {
+                    let found = crate::kit_swap::of_class(
+                        dir.as_deref(),
+                        &kits,
+                        class,
+                        crate::kit_swap::MAX_KITS,
+                        &flag,
+                    );
+                    if !flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(found);
+                    }
+                });
+            if spawned.is_ok() {
+                self.swap_job = Some(SwapJob {
+                    key: key.clone(),
+                    rev: self.rev,
+                    rx,
+                    stop,
+                });
+            } else {
+                self.swap = Some((key.clone(), self.rev, Arc::new(Vec::new())));
+            }
+        }
+        self.swap
+            .as_ref()
+            .filter(|(k, _, _)| *k == key)
+            .map(|(_, _, kits)| kits.clone())
+    }
+
+    /// A search [`Self::class_kits`] started is still running.
+    pub fn class_kits_busy(&self) -> bool {
+        self.swap_job.is_some()
+    }
+
+    /// [`Self::class_kits`] found now, on this thread (the control interface), with the number
+    /// of kits passed over because their files are not read yet, and whether the kits are the
+    /// kit list's.
+    pub fn class_kits_now(
+        &self,
+        class: DrumClass,
+        current: Option<&Path>,
+    ) -> (crate::kit_swap::Found, bool) {
+        let (kits, from_list) = self.swap_kits(current);
+        let found = crate::kit_swap::of_class(
+            self.data.as_deref(),
+            &kits,
+            class,
+            crate::kit_swap::MAX_KITS,
+            &AtomicBool::new(false),
+        );
+        (found, from_list)
     }
 
     /// The kit list read, when there is one.
@@ -2324,6 +2444,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("the background work did not finish");
+    }
+
+    /// A channel's Other Kits menu: nothing the first time it asks (the search is on another
+    /// thread, from the kept listings), then the other kits' samples of the channel's class.
+    #[test]
+    fn a_channels_other_kits_are_found_in_the_background() {
+        let lib = library("swap");
+        let data = temp("swap-data");
+        let mut v = KitBrowser::with(Some(data), vec![lib.to_string_lossy().into_owned()]);
+        v.scan_now(false);
+        wait(&mut v);
+        let own = lib.join("Machines/Roland TR-808");
+        let kick = DrumClass::Kick;
+        assert!(
+            v.class_kits(kick, Some(&own)).is_none(),
+            "not on this thread"
+        );
+        let mut found = None;
+        for _ in 0..2000 {
+            found = v.class_kits(kick, Some(&own));
+            if found.is_some() && !v.class_kits_busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let found = found.expect("the search did not finish");
+        for kit in found.iter() {
+            assert_ne!(Path::new(&kit.path), own, "never the rack's own kit");
+            assert!(!kit.samples.is_empty());
+            for (_, file) in &kit.samples {
+                assert!(file.is_file(), "{} is a file", file.display());
+                assert_eq!(crate::kit_classify::classify(&file.to_string_lossy()), kick);
+            }
+        }
+        // The only other kit with a kick (the pack's files are under "Breaks": loops).
+        let names: Vec<&str> = found.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["LinnDrum"]);
+        // Asked again, it is there at once; another class starts another search.
+        assert!(v.class_kits(kick, Some(&own)).is_some());
+        assert!(!v.class_kits_busy());
+        assert!(v.class_kits(DrumClass::Snare, Some(&own)).is_none());
+        assert!(v.class_kits_busy());
     }
 
     #[test]

@@ -82,7 +82,7 @@ pub enum DragMode {
 
 impl DragMode {
     /// In the order of Logic's Drag menu.
-    const ALL: [DragMode; 5] = [
+    pub(crate) const ALL: [DragMode; 5] = [
         DragMode::Overlap,
         DragMode::NoOverlap,
         DragMode::XFade,
@@ -260,6 +260,8 @@ pub struct TracksView {
     edge_drag: Option<(usize, usize, f64, bool)>,
     /// A region's start being dragged: (track, region, new start in quarter notes).
     start_drag: Option<(usize, usize, f64)>,
+    /// A track header being dragged to another place in the list (`track_reorder.rs`).
+    pub(crate) track_drag: Option<crate::track_reorder::TrackDrag>,
     /// The Marquee tool's selection of a stretch of time (`marquee.rs`).
     pub range: crate::marquee::State,
     /// The Solo tool held down on a region: whether the transport was playing before.
@@ -510,6 +512,7 @@ impl Default for TracksView {
             fade_drag: None,
             edge_drag: None,
             start_drag: None,
+            track_drag: None,
             drag_origin: None,
             range: Default::default(),
             solo_hold: None,
@@ -748,9 +751,9 @@ fn hide_button(ui: &Ui, g: &Painter, p: &mut Project, i: usize, rect: Rect) {
     }
 }
 
-/// An M/S/R/I key (4.7): a bone key latched with its LED lit while on. All four speak the
-/// same language: the LED in its own column at the left, the letter centred beside it.
-/// Returns whether it was clicked.
+/// An M/S/I key (4.7): a bone key latched with its LED lit while on. They speak the same
+/// language: the LED in its own column at the left, the letter centred beside it. (R is
+/// [`record_button`].) Returns whether it was clicked.
 fn header_button(
     ui: &Ui,
     g: &Painter,
@@ -770,6 +773,20 @@ fn header_button(
         true,
         label,
         None,
+    );
+    resp.clicked()
+}
+
+/// A track's R key (record arm), in the place and with the click of the other header keys:
+/// armed, it shows a solid red dot (`hw_tracks::record_key`). Returns whether it was clicked.
+fn record_button(ui: &Ui, g: &Painter, rect: Rect, track: usize, armed: bool) -> bool {
+    let resp = ui.interact(rect, id(("hdrbtn", (track, "r"))), Sense::click());
+    hw_tracks::record_key(
+        g,
+        rect,
+        armed,
+        resp.is_pointer_button_down_on(),
+        resp.hovered(),
     );
     resp.clicked()
 }
@@ -2796,8 +2813,9 @@ fn type_code(kind: TrackKind) -> &'static str {
 }
 
 /// Draws track `i`'s header (`selected`: drawn as a selected track) and returns the response
-/// of its background: the caller selects the track on a click (`track_selection.rs`), and
-/// opens the right-click menu; the keys on it handle their own clicks.
+/// of its background: the caller selects the track on a click (`track_selection.rs`), moves
+/// it in the list on a drag (`track_reorder.rs`), and opens the right-click menu; the keys on
+/// it handle their own clicks.
 #[allow(clippy::too_many_arguments)]
 fn header(
     ui: &Ui,
@@ -2822,7 +2840,7 @@ fn header(
         !p.header_hidden.contains(&HeaderPart::Pan),
     );
     hw_tracks::header_bg(g, hdr, selected);
-    let resp = ui.interact(hdr, id(("hdr", i)), Sense::click());
+    let resp = ui.interact(hdr, id(("hdr", i)), Sense::click_and_drag());
 
     let indent = f32::from(p.tracks[i].indent) * INDENT_W;
     let folder = p.tracks[i].kind == TrackKind::Folder;
@@ -2977,7 +2995,7 @@ fn header(
         bx += pitch;
         // Aux and Folder tracks hold no regions, so there is nothing to record into.
         if t.kind.has_regions() {
-            if header_button(ui, g, at(bx), (i, "r"), "R", t.rec) {
+            if record_button(ui, g, at(bx), i, t.rec) {
                 t.rec = !t.rec;
             }
             bx += pitch;
@@ -4203,8 +4221,11 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
         Some(ToolAct::Drop(group, delta, down, copy)) => {
             let landed =
                 crate::drag_modes::drop(p, &s.auto, &group, delta, down, copy, v.drag_mode);
-            // The copies (or the regions on their new tracks) are what is selected.
-            if copy || down != 0 {
+            // The copies (or the regions on their new tracks) are what is selected; so are
+            // regions whose place in the track's list changed because one under them went.
+            let renumbered = landed.len() != group.len()
+                || landed.iter().zip(&group).any(|(l, g)| *l != (g.0, g.1));
+            if copy || down != 0 || renumbered {
                 v.select_many(&landed);
                 if let Some(&(t, _)) = landed.first() {
                     p.selected_track = t;
@@ -4400,12 +4421,24 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
     // ---- headers
     let gh = ui.painter_at(headers);
     gh.rect_filled(headers, 0.0, hw_tracks::PANEL_INSPECTOR());
+    // A track header being dragged (`track_reorder.rs`): Escape puts it back, and it stays put
+    // back until the button is let go. `track_drop`: the one let go this frame.
+    if let Some(drag) = s.tracks.track_drag.as_mut() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            drag.put_back = true;
+            drag.target = None;
+        }
+    }
+    let mut track_drop = None;
     for (i, &(top, row_h)) in rows.iter().enumerate() {
         if row_h <= 0.0 {
             continue;
         }
         let y = headers.top() + top - scroll_y;
-        if y + row_h < headers.top() || y > headers.bottom() {
+        // A header being dragged is kept in the loop when scrolled out of sight, so that
+        // letting it go is still seen.
+        let dragged = s.tracks.track_drag.is_some_and(|d| d.from == i);
+        if (y + row_h < headers.top() || y > headers.bottom()) && !dragged {
             continue;
         }
         let chooser = crate::automation_ui::chooser_height(&s.auto, &p.tracks[i]);
@@ -4426,6 +4459,29 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
         } else if resp.clicked() {
             let how = crate::track_selection::Click::from_mods(ui.input(|i| i.modifiers));
             crate::track_selection::click(p, &mut s.tracks, i, how, hide_view);
+        }
+        // A drag of the header up or down moves the track in the list, as in Logic
+        // (`track_reorder.rs`). A track that cannot be moved is not picked up, and none is
+        // while recording (the recording names its track by number).
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && s.tracks.track_drag.is_none()
+            && !p.recording
+            && p.can_move_track(i).is_ok()
+        {
+            s.tracks.track_drag = Some(crate::track_reorder::TrackDrag {
+                from: i,
+                target: None,
+                put_back: false,
+            });
+        }
+        if let Some(drag) = s.tracks.track_drag.as_mut().filter(|d| d.from == i) {
+            if let Some(pt) = resp.interact_pointer_pos().filter(|_| !drag.put_back) {
+                let y = pt.y - headers.top() + scroll_y;
+                drag.target = crate::track_reorder::drop_target(&rows, i, y);
+            }
+            if resp.drag_stopped() {
+                track_drop = s.tracks.track_drag.take();
+            }
         }
         if chooser > 0.0 {
             let strip = crate::automation::Strip::Track(i);
@@ -4482,6 +4538,25 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &crate::mixer
     }
     if let Some(action) = picked {
         apply_ctx(action, p, s, lanes.width());
+    }
+    // ---- a track header being dragged: the line shows where it would land; letting it go
+    // moves the track there.
+    if s.tracks.track_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        s.tracks.track_drag = None;
+    }
+    if let Some(drag) = s.tracks.track_drag.filter(|d| !d.put_back) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(target) = drag.target {
+            let y = (headers.top() + target.line_y - scroll_y)
+                .clamp(headers.top() + 1.0, headers.bottom() - 1.0);
+            gh.hline(headers.x_range(), y, Stroke::new(2.0, theme::ORANGE()));
+        }
+    }
+    if let Some((from, target)) = track_drop.and_then(|d| Some((d.from, d.target?))) {
+        if crate::track_reorder::drop_track(p, s, from, target.to) {
+            // The rows above were laid out for the old order: draw the new one next frame.
+            ui.ctx().request_repaint();
+        }
     }
     let v = &mut s.tracks;
 
@@ -5695,6 +5770,62 @@ mod grid_fill_tests {
 
     fn rect_of(ctx: &egui::Context, key: impl std::hash::Hash + std::fmt::Debug) -> Rect {
         ctx.read_response(id(key)).expect("drawn").rect
+    }
+
+    /// An armed track's R key has a solid red dot in its centre that stands out from the cap;
+    /// a track that is not armed has no red on its key. In both looks.
+    #[test]
+    fn an_armed_record_key_has_a_red_dot_and_an_unarmed_one_has_no_red() {
+        let is_red = |c: [u8; 4]| c[0] > 170 && c[1] < 80 && c[2] < 80;
+        for look in [theme::Theme::Graphite, theme::Theme::Bone] {
+            theme::set_for_thread(Some(look));
+            let (mut p, mut s) = rig();
+            p.selected_track = 1;
+            p.tracks[0].rec = true;
+            p.tracks[1].rec = false;
+            let meters = crate::mixer::Meters::default();
+            let ppp = 2.0;
+            let (img, ctx) =
+                crate::ui_test::render_image(1400.0, 420.0, ppp, theme::BONE(), |ui| {
+                    theme::apply(ui.ctx());
+                    show(ui, &mut p, &mut s, &meters)
+                })
+                .unwrap();
+            if let Some(dir) = std::env::var_os("PROWAVE_PNG_DIR") {
+                let _ = std::fs::create_dir_all(&dir);
+                img.save(std::path::Path::new(&dir).join(format!("record-key-{look:?}.png")))
+                    .unwrap();
+            }
+            let px = |at: Pos2| img.get_pixel((at.x * ppp) as u32, (at.y * ppp) as u32).0;
+            let reds = |key: Rect| {
+                let (x0, x1) = ((key.left() * ppp) as u32, (key.right() * ppp) as u32);
+                let (y0, y1) = ((key.top() * ppp) as u32, (key.bottom() * ppp) as u32);
+                (x0..x1)
+                    .flat_map(|x| (y0..y1).map(move |y| (x, y)))
+                    .filter(|&(x, y)| is_red(img.get_pixel(x, y).0))
+                    .count()
+            };
+            let armed = rect_of(&ctx, ("hdrbtn", (0usize, "r")));
+            let plain = rect_of(&ctx, ("hdrbtn", (1usize, "r")));
+            assert_eq!(
+                armed.size(),
+                plain.size(),
+                "{look:?}: the key keeps its size"
+            );
+            // The dot: red at the centre and 3 points to each side of it (at least 7 across).
+            for dx in [-3.0, 0.0, 3.0] {
+                let c = px(armed.center() + vec2(dx, 0.0));
+                assert!(is_red(c), "{look:?}: {c:?} at {dx} from the centre");
+            }
+            assert_eq!(reds(plain), 0, "{look:?}: red on a key that is not armed");
+            // It stands out from the cap around it (WCAG contrast for graphics: 3 to 1).
+            let colour = |c: [u8; 4]| Color32::from_rgb(c[0], c[1], c[2]);
+            let cap = px(pos2(armed.left() + 3.5, armed.center().y));
+            let dot = px(armed.center());
+            let ratio = crate::plugin_ratings::contrast(colour(dot), colour(cap));
+            assert!(ratio >= 3.0, "{look:?}: {dot:?} on {cap:?} is {ratio}");
+        }
+        theme::set_for_thread(None);
     }
 
     #[test]

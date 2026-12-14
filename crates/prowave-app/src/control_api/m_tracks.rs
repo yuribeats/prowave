@@ -9,6 +9,7 @@ use crate::automation::{self, ParamDesc, Strip};
 use crate::mixer::{InsertAct, MASTER_STRIP};
 use crate::model::{Project, TrackKind};
 use crate::plugins::PluginSlot;
+use crate::track_reorder::Refusal;
 use prowave_engine::{AutoTarget, FxKind, InputSource};
 use serde_json::{json, Value};
 
@@ -113,42 +114,22 @@ fn track_move(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     let pr = &mut cx.app.project;
     let n = pr.tracks.len();
     let to = (params.i64("to").unwrap_or(1).clamp(1, n as i64) - 1) as usize;
-    if matches!(pr.tracks[from].kind, TrackKind::Folder | TrackKind::Vca) {
-        return Err(RpcError::new(
-            Code::NotSupported,
-            "folder and VCA tracks stay where they are: other tracks point at their place",
-        ));
-    }
-    if pr.tracks.iter().any(|t| t.kind == TrackKind::Folder) {
-        return Err(RpcError::new(
-            Code::NotSupported,
-            "the project has track stacks (folders), whose tracks are told by their place: release the stacks before moving tracks",
-        ));
-    }
-    if from != to {
-        // The app has no gesture for this; the tracks are renumbered with the model's own
-        // helpers, so VCA assignments keep pointing at the same tracks.
-        let own_vca = pr.tracks[from].vca;
-        let vca_name = own_vca
-            .and_then(|v| pr.tracks.get(v))
-            .map(|t| t.name.clone());
-        let mut track = pr.tracks.remove(from);
-        pr.vca_removed(from);
-        track.vca = None;
-        track.indent = 0;
-        pr.tracks.insert(to, track);
-        pr.vca_inserted(to);
-        if let Some(name) = vca_name {
-            let v = pr
-                .tracks
-                .iter()
-                .position(|t| t.kind == TrackKind::Vca && t.name == name);
-            pr.assign_vca(to, v);
+    // The same code as a drag of the track's header in the Tracks area (`track_reorder.rs`).
+    match pr.move_track(from, to) {
+        Ok(true) => forget_region_selection(cx),
+        Ok(false) => {}
+        Err(Refusal::FolderOrVca) => {
+            return Err(RpcError::new(
+                Code::NotSupported,
+                "folder and VCA tracks stay where they are: other tracks point at their place",
+            ));
         }
-        pr.normalize_nesting();
-        pr.selected_track = to;
-        pr.song_rev += 1;
-        forget_region_selection(cx);
+        Err(Refusal::Stacks) => {
+            return Err(RpcError::new(
+                Code::NotSupported,
+                "the project has track stacks (folders), whose tracks are told by their place: release the stacks before moving tracks",
+            ));
+        }
     }
     let list = cx.ids().track_ids();
     ok(json!({"id": cx.core.ids.track_id(to), "number": to + 1, "order": list}))
@@ -724,6 +705,57 @@ fn effect_move(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }))
 }
 
+/// `plugin.move` and `plugin.copy`: a plug-in effect put in another Audio FX slot, as a drag
+/// in the Mixer does (with Option held for a copy).
+fn plugin_place(cx: &mut Cx, params: &P, copy: bool) -> Result<Reply, RpcError> {
+    let strip = state::req_strip(&cx.app.project, &cx.core.ids, params, "track")?;
+    let FxRef::Plugin(j) = req_fx(cx, strip, params)? else {
+        return Err(RpcError::new(
+            Code::NotSupported,
+            "a built-in effect of an older project stays on its strip (effect.move orders it there)",
+        ));
+    };
+    let to = if params.has("to") {
+        state::req_strip(&cx.app.project, &cx.core.ids, params, "to")?
+    } else {
+        strip
+    };
+    let pr = &cx.app.project;
+    let Some(uid) = pr
+        .strip_plugins(strip)
+        .and_then(|l| l.get(j))
+        .map(|s| s.uid)
+    else {
+        return Err(RpcError::not_found("that effect is gone"));
+    };
+    let count = pr.strip_plugins(to).map_or(0, Vec::len);
+    let at = match params.i64("at") {
+        Some(n) => (n.max(1) - 1) as usize,
+        None => count,
+    };
+    let placed =
+        crate::plugin_move::drop_effect(&cx.app.plugins, &mut cx.app.project, uid, to, at, copy)
+            .map_err(|e| RpcError::new(Code::NotSupported, e))?;
+    cx.ctx.request_repaint();
+    let pr = &cx.app.project;
+    ok(json!({
+        "track": state::strip_id(&cx.core.ids, placed.strip),
+        "effect": fx_json(pr, placed.strip, FxRef::Plugin(placed.at)),
+        "effects": state::effects_json(pr, placed.strip),
+        "from": state::strip_id(&cx.core.ids, strip),
+        "from_effects": state::effects_json(pr, strip),
+        "changed": placed.changed,
+    }))
+}
+
+fn plugin_move(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
+    plugin_place(cx, params, false)
+}
+
+fn plugin_copy(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
+    plugin_place(cx, params, true)
+}
+
 // ------------------------------------------------------------------ parameters
 
 fn strip_of(strip: usize) -> Strip {
@@ -1249,6 +1281,71 @@ fn plugin_window(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     }))
 }
 
+/// The Side Chain menu of an effect's window: reads it, or with `source` sets it.
+fn plugin_sidechain(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
+    let strip = state::req_strip(&cx.app.project, &cx.core.ids, params, "track")?;
+    let FxRef::Plugin(j) = req_fx(cx, strip, params)? else {
+        return Err(RpcError::new(
+            Code::NotSupported,
+            "the built-in effects have no side-chain input",
+        ));
+    };
+    let slot = req_slot(cx, strip, params)?;
+    if strip >= cx.app.project.tracks.len() {
+        return Err(RpcError::new(
+            Code::NotSupported,
+            "the Stereo Out's plug-ins take no side chain",
+        ));
+    }
+    let has_input = cx
+        .app
+        .plugins
+        .takes_sidechain(&cx.app.project, strip, (j + 1) as u8);
+    if params.has("source") {
+        let source = match params.str("source") {
+            Some("off" | "none" | "") => None,
+            _ => Some(state::req_track(
+                &cx.app.project,
+                &cx.core.ids,
+                params,
+                "source",
+            )?),
+        };
+        if let Some(s) = source {
+            if s == strip || !crate::sidechain::can_feed(&cx.app.project, s) {
+                return Err(RpcError::invalid(
+                    "source",
+                    "a side chain takes the sound of another track that has sound of its own",
+                ));
+            }
+            if !has_input {
+                return Err(RpcError::new(
+                    Code::NotSupported,
+                    format!(
+                        "\"{}\" has no side-chain input the app can feed (an Audio Unit effect that is running and has one)",
+                        slot.name
+                    ),
+                ));
+            }
+        }
+        crate::sidechain::set_source(&mut cx.app.project, slot.uid, source);
+        cx.ctx.request_repaint();
+    }
+    let p = &cx.app.project;
+    let now = crate::sidechain::source_of(p, slot.uid);
+    let sources: Vec<String> = crate::sidechain::sources(p, strip)
+        .into_iter()
+        .map(|s| cx.core.ids.track_id(s))
+        .collect();
+    ok(json!({
+        "plugin": state::slot_json(&slot),
+        "has_input": has_input,
+        "source": now.map(|s| cx.core.ids.track_id(s)),
+        "source_name": now.map(|s| p.tracks[s].name.clone()),
+        "sources": sources,
+    }))
+}
+
 // ------------------------------------------------------------------ automation
 
 /// A lane's value in the parameter's own units.
@@ -1501,7 +1598,7 @@ pub fn methods() -> Vec<Method> {
             vec![track(), p("name", Ty::Str, "the new name").req()], "{id, name}", track_rename).changes(),
         m("track.move", "Puts a track at another place in the list.",
             vec![track(), p("to", Ty::Int, "its new number in the list, from 1").req().range(1.0, 1024.0)],
-            "{id, number, order: [ids]}; the app has no gesture for this, so it is done here with the project's own renumbering; folder and VCA tracks cannot be moved",
+            "{id, number, order: [ids]}; the same as dragging the track's header up or down in the Tracks area; folder and VCA tracks cannot be moved, and no track can while the project has track stacks",
             track_move).changes(),
         m("track.set", "Sets a track's strip: mute, solo, record arm, monitoring, level, pan, input, output, VCA, name.",
             vec![
@@ -1560,6 +1657,22 @@ pub fn methods() -> Vec<Method> {
         m("effect.move", "Moves an effect up or down among the strip's effects of its kind.",
             vec![strip(), effect().req(), p("by", Ty::Int, "slots to move: negative is earlier in the chain").req().range(-64.0, 64.0)],
             "{track, effect, effects}", effect_move).changes(),
+        m("plugin.move", "Moves a plug-in effect to another Audio FX slot, on its own strip or on another one, as dragging it in the Mixer does. It arrives with its settings as they are now (read from the running plug-in), its Bypass state, its automation and its side-chain source (none when the strip it lands on is that source or the Stereo Out). Its instance is closed and opened again on the strip it lands on, and keeps its uid.",
+            vec![
+                strip(), effect().req(),
+                p("to", Ty::Any, "the strip it goes to: a track's id, name or number, or \"master\" (default: its own strip)"),
+                p("at", Ty::Int, "the place among that strip's plug-ins, as they are now, that it goes in front of, from 1 (default: after the last)").range(1.0, 255.0),
+            ],
+            "{track, effect, effects, from, from_effects, changed}; track is the strip it is on now, changed is false when it was put where it already was; a VCA or folder track takes no effects",
+            plugin_move).changes(),
+        m("plugin.copy", "Puts a copy of a plug-in effect in another Audio FX slot, on its own strip or on another one, as Option-dragging it in the Mixer does. The copy is a new instance with a new uid and the original's settings as they are now, its Bypass state and its side-chain source (none when the strip it lands on is that source or the Stereo Out); it has no automation. The original stays as it is.",
+            vec![
+                strip(), effect().req(),
+                p("to", Ty::Any, "the strip the copy goes to: a track's id, name or number, or \"master\" (default: the original's strip)"),
+                p("at", Ty::Int, "the place among that strip's plug-ins, as they are now, that the copy goes in front of, from 1 (default: after the last)").range(1.0, 255.0),
+            ],
+            "{track, effect, effects, from, from_effects, changed}; effect is the copy",
+            plugin_copy).changes(),
         m("plugin.params", "Every parameter of a strip, by device: the mixer (volume, pan, mute, sends), each built-in effect, the instrument and each plug-in, with its range and value now.",
             vec![strip(), effect(), instrument()],
             "{track, devices: [{device: mixer|insert:N|plugin:<uid>, name, running, params: [{param, name, min, max, value, text, unit?, stepped?, choices?}]}]}; with effect or instrument, only that device",
@@ -1579,6 +1692,10 @@ pub fn methods() -> Vec<Method> {
         m("plugin.window", "Opens or closes the window of an instrument or effect.",
             vec![strip(), effect(), instrument(), p("open", Ty::Bool, "true opens (the default), false closes")],
             "{plugin|effect, open}", plugin_window),
+        m("plugin.sidechain", "The Side Chain menu of an effect's window: the track whose sound feeds the effect's side-chain input (a compressor on the bass that ducks to the kick). Without `source` it is read.",
+            vec![strip(), effect(), p("source", Ty::Any, "the track to take the sound of (its id, name or number), after its effects and before its fader; \"off\" for no side chain")],
+            "{plugin, has_input, source, source_name, sources: [ids]}; has_input is whether the running plug-in has a side-chain input (an Audio Unit effect on a track); a source set while it is bypassed is kept and feeds it when it runs",
+            plugin_sidechain).changes(),
         m("automation.get", "The automation of a strip: one parameter's breakpoints, or every lane that has any.",
             vec![strip(), p("param", Ty::Str, "only this parameter (key or name)"), effect(), instrument()],
             "{track, lanes: [{param, name, unit, min, max, points: [{at: {bar, position, beat, seconds}, value, curve}]}]}; values are in the parameter's own units",

@@ -113,6 +113,126 @@ fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
 }
 
+// ------------------------------------------------------------------ the debug log
+
+/// `debug.log` gives the log's last events, by area and level; `debug.info` the facts; and
+/// every call that comes over the socket is in the log by its name, without its parameters.
+#[test]
+fn the_debug_log_and_the_facts_are_read_and_calls_are_written_to_it() {
+    use crate::debug_log::{self, Area};
+    // The app's log, in a folder of this test run: never the real one.
+    let dir = debug_log::install_for_tests();
+    assert!(
+        dir.starts_with(std::env::temp_dir().canonicalize().unwrap())
+            || dir.starts_with(std::env::temp_dir())
+    );
+    let mut rig = Rig::new();
+    debug_log::warn(Area::Midi, "marker-one of the control test");
+    debug_log::info(Area::Audio, "marker-two of the control test");
+
+    let all = rig.call("debug.log", json!({"lines": 5000}));
+    assert_eq!(
+        s(&all["file"]),
+        dir.join("prowave.log").display().to_string()
+    );
+    let lines: Vec<&str> = all["lines"].as_array().unwrap().iter().map(s).collect();
+    assert_eq!(all["count"], lines.len());
+    let one = lines
+        .iter()
+        .position(|l| l.ends_with("WARN  midi    marker-one of the control test"));
+    let two = lines
+        .iter()
+        .position(|l| l.ends_with("INFO  audio   marker-two of the control test"));
+    assert!(one.is_some() && one < two, "oldest first: {lines:?}");
+
+    let midi = rig.call("debug.log", json!({"lines": 5000, "area": "midi"}));
+    let midi: Vec<&str> = midi["lines"].as_array().unwrap().iter().map(s).collect();
+    assert!(midi.iter().any(|l| l.contains("marker-one")));
+    for l in &midi {
+        assert_eq!(
+            debug_log::parse_line(l).map(|(_, a)| a),
+            Some(Area::Midi),
+            "{l}"
+        );
+    }
+    let loud = rig.call(
+        "debug.log",
+        json!({"lines": 5000, "area": "audio", "level": "warn"}),
+    );
+    assert!(
+        !loud["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| s(l).contains("marker-two")),
+        "an INFO line is below warn"
+    );
+    assert_eq!(rig.call("debug.log", json!({"lines": 1}))["count"], 1);
+    let e = rig
+        .try_call("debug.log", json!({"area": "everything"}))
+        .unwrap_err();
+    assert_eq!(e.code, Code::InvalidParams, "{}", e.message);
+    let e = rig.try_call("debug.log", json!({"lines": 0})).unwrap_err();
+    assert_eq!(e.code, Code::InvalidParams, "{}", e.message);
+
+    let info = rig.call("debug.info", json!({}));
+    assert_eq!(info["app"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(s(&info["app"]["log"]), s(&all["file"]));
+    assert_eq!(info["audio"], Value::Null, "this app has no engine");
+    assert!(info["midi"]["outputs"].is_array() && info["midi"]["inputs_open"].is_array());
+    assert!(info["plugins"]["quarantined"].is_u64());
+    assert_eq!(info["project"]["tracks"], rig.app.project.tracks.len());
+    assert_eq!(info["project"]["path"], Value::Null);
+
+    // A call as the socket hands it over: its name and how it went, never its parameters.
+    let mut request = |method: &str, params: Value| {
+        let request = protocol::Request {
+            id: Some(json!(7)),
+            method: method.to_string(),
+            params: params.as_object().cloned().unwrap(),
+        };
+        let incoming = super::server::Incoming {
+            conn: 1,
+            request,
+            at: Instant::now(),
+        };
+        super::handle(&mut rig.app, &rig.ctx, &mut rig.core, incoming);
+    };
+    request("track.remove", json!({"track": "no-such-track-here"}));
+    request(
+        "track.add",
+        json!({"kind": "audio", "name": "secret-name-of-the-track"}),
+    );
+    request("no.such.method\nINFO forged", json!({}));
+    let control = rig.call("debug.log", json!({"lines": 5000, "area": "control"}));
+    let control: Vec<&str> = control["lines"].as_array().unwrap().iter().map(s).collect();
+    assert!(
+        control
+            .iter()
+            .any(|l| l.ends_with("INFO  control track.add ok")),
+        "{control:?}"
+    );
+    assert!(
+        control
+            .iter()
+            .any(|l| l.contains("WARN  control track.remove failed (")),
+        "{control:?}"
+    );
+    assert!(
+        control
+            .iter()
+            .any(|l| l
+                .contains("WARN  control no.such.method INFO forged failed (method_not_found)")),
+        "one line, whatever the name: {control:?}"
+    );
+    assert!(
+        !control
+            .iter()
+            .any(|l| l.contains("secret-name-of-the-track")),
+        "no parameters in the log: {control:?}"
+    );
+}
+
 // ------------------------------------------------------------------ the wire format
 
 #[test]
@@ -686,6 +806,57 @@ fn tracks_are_added_set_moved_and_removed_and_keep_their_ids() {
 
 /// The native instruments are listed, go into a track by id or by name, and their parameters
 /// and windows are reached as a native effect's are.
+/// `track.move` and a track header dragged in the Tracks area are the same edit: the same
+/// project afterwards, and one undo step each.
+#[test]
+fn track_move_and_a_dragged_header_give_the_same_project() {
+    let rig = || {
+        let mut r = Rig::new();
+        for (kind, name) in [("audio", "Vox"), ("instrument", "Keys"), ("vca", "Group")] {
+            r.call("track.add", json!({"kind": kind, "name": name}));
+        }
+        r.call("track.set", json!({"track": "Vox", "vca": "Group"}));
+        r.app.history.reset(&r.app.project);
+        r
+    };
+    let (mut by_call, mut by_drag) = (rig(), rig());
+    let from = by_call
+        .app
+        .project
+        .tracks
+        .iter()
+        .position(|t| t.name == "Vox")
+        .unwrap();
+    assert!(by_call.app.project.tracks[from].vca.is_some());
+    // "Vox" goes to the top of the list.
+    by_call.call("track.move", json!({"track": "Vox", "to": 1}));
+    assert!(crate::track_reorder::drop_track(
+        &mut by_drag.app.project,
+        &mut by_drag.app.ui,
+        from,
+        0
+    ));
+    assert!(by_drag.app.history.record(&by_drag.app.project));
+    let doc = |r: &Rig| crate::file_commands::content(&r.app.project);
+    assert!(doc(&by_call) == doc(&by_drag));
+    assert_eq!(by_call.app.project.tracks[0].name, "Vox");
+    assert_eq!(by_drag.app.project.tracks[0].name, "Vox");
+    assert_eq!(
+        by_call.app.project.selected_track,
+        by_drag.app.project.selected_track
+    );
+    assert!(by_call.app.history.can_undo() && by_drag.app.history.can_undo());
+    // Its own place: nothing changes and there is no second step.
+    assert!(!crate::track_reorder::drop_track(
+        &mut by_drag.app.project,
+        &mut by_drag.app.ui,
+        0,
+        0
+    ));
+    assert!(!by_drag.app.history.record(&by_drag.app.project));
+    assert!(doc(&by_call) == doc(&by_drag));
+}
+
 #[test]
 fn native_instruments_are_listed_set_and_their_parameters_moved() {
     let mut r = Rig::new();
@@ -835,6 +1006,57 @@ fn instruments_and_effects_are_listed_loaded_ordered_bypassed_and_removed() {
         json!({"track": "master", "effect": "insert:1"}),
     );
     assert!(r.app.project.master_inserts.is_empty());
+}
+
+#[test]
+fn a_plugin_is_moved_and_copied_to_another_strip_with_what_it_is_set_to() {
+    let mut r = Rig::new();
+    let native = &prowave_engine::native_effects()[0];
+    let added = r.call("effect.add", json!({"track": 1, "id": native.id}));
+    let plugin = s(&added["effect"]["ref"]).to_string();
+    r.call(
+        "effect.bypass",
+        json!({"track": 1, "effect": plugin, "on": true}),
+    );
+    r.app.project.tracks[0].au_effects[0].state = Some(vec![1, 2, 3]);
+
+    // Moved to the Stereo Out: the same plug-in, off its track.
+    let moved = r.call(
+        "plugin.move",
+        json!({"track": 1, "effect": plugin, "to": "master"}),
+    );
+    assert_eq!(s(&moved["track"]), "master");
+    assert_eq!(s(&moved["effect"]["ref"]), plugin);
+    assert_eq!(moved["effect"]["bypass"], json!(true));
+    assert_eq!(moved["from_effects"], json!([]));
+    assert_eq!(moved["changed"], json!(true));
+    assert!(r.app.project.tracks[0].au_effects.is_empty());
+    assert_eq!(
+        r.app.project.master_au_effects[0].state,
+        Some(vec![1, 2, 3])
+    );
+
+    // Copied back to the track: another plug-in with the same settings; the first stays.
+    let copied = r.call(
+        "plugin.copy",
+        json!({"track": "master", "effect": plugin, "to": 1, "at": 1}),
+    );
+    assert_ne!(s(&copied["effect"]["ref"]), plugin);
+    assert_eq!(copied["effect"]["bypass"], json!(true));
+    assert_eq!(r.app.project.master_au_effects.len(), 1);
+    let copy = &r.app.project.tracks[0].au_effects[0];
+    assert_eq!(copy.state, Some(vec![1, 2, 3]));
+    assert_ne!(copy.uid, r.app.project.master_au_effects[0].uid);
+
+    // Put where it is: nothing changes. A built-in effect of an older project stays.
+    let same = r.call("plugin.move", json!({"track": "master", "effect": plugin}));
+    assert_eq!(same["changed"], json!(false));
+    r.call("effect.add", json!({"track": 1, "id": "Compressor"}));
+    let e = r.err(
+        "plugin.move",
+        json!({"track": 1, "effect": "insert:1", "to": "master"}),
+    );
+    assert!(e.message.contains("built-in effect"), "{}", e.message);
 }
 
 #[test]
@@ -1108,6 +1330,92 @@ fn midi_regions_are_made_and_their_notes_written_with_lyrics() {
         r.err("region.create", json!({"track": 2, "bar": 1})).code,
         Code::NotSupported
     );
+}
+
+#[test]
+fn region_methods_keep_midi_regions_off_each_other_and_say_what_they_did() {
+    let mut r = Rig::new();
+    let quarter = |start: f64| json!({"pitch": 60, "start": start, "length": 1});
+    let bar_notes =
+        |bars: u32| -> Vec<Value> { (0..bars * 4).map(|b| quarter(f64::from(b))).collect() };
+    // "A" bars 1-5 with a note on every beat.
+    let a = r.call(
+        "region.create",
+        json!({"track": 1, "bar": 1, "name": "A", "notes": bar_notes(4)}),
+    );
+    assert_eq!(a["overlaps"], json!([]));
+    let a_id = s(&a["id"]).to_string();
+    // "B" made at bars 4-6: it wins, and A ends at bar 4 without its last four notes.
+    let b = r.call(
+        "region.create",
+        json!({"track": 1, "bar": 4, "length_bars": 2, "name": "B"}),
+    );
+    let b_id = s(&b["id"]).to_string();
+    let o = &b["overlaps"];
+    assert_eq!(o.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (s(&o[0]["what"]), s(&o[0]["name"]), &o[0]["notes_removed"]),
+        ("trimmed", "A", &json!(4))
+    );
+    assert_eq!(
+        (f(&o[0]["was"]["start_bar"]), f(&o[0]["was"]["end_bar"])),
+        (1.0, 5.0)
+    );
+    assert_eq!(o[0]["regions"], json!([a_id]), "A keeps its id");
+    let a_now = r.call("region.get", json!({"region": a_id}));
+    assert_eq!(
+        (f(&a_now["length_bars"]), &a_now["note_count"]),
+        (3.0, &json!(12))
+    );
+    // "C" made inside A (bar 2, one bar): A is cut in two around it.
+    let c = r.call(
+        "region.create",
+        json!({"track": 1, "bar": 2, "length_bars": 1, "name": "C"}),
+    );
+    let o = &c["overlaps"];
+    assert_eq!(s(&o[0]["what"]), "split");
+    assert_eq!(o[0]["regions"].as_array().unwrap().len(), 2);
+    assert_eq!(o[0]["notes_removed"], json!(4));
+    // B moved onto C: C is covered and removed.
+    let moved = r.call("region.move", json!({"region": b_id, "bar": 2}));
+    assert_eq!(s(&moved["id"]), b_id);
+    let whats: Vec<&str> = moved["overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| s(&c["what"]))
+        .collect();
+    assert!(whats.contains(&"removed"), "{whats:?}");
+    // A loop stops at the next region: the first piece of A (bar 1) looped for 20 bars
+    // reaches only to B at bar 2, which is no loop at all.
+    let looped = r.call("region.loop", json!({"region": a_id, "repeats": 20}));
+    assert_eq!(f(&looped["loop_beats"]), 0.0);
+    assert_eq!(s(&looped["overlaps"][0]["what"]), "loop_cut");
+    // B lengthened to bar 10 wins over what lies there: "D", four bars at bar 6.
+    r.call("region.create", json!({"track": 1, "bar": 6, "name": "D"}));
+    let resized = r.call("region.resize", json!({"region": b_id, "end_bar": 10}));
+    assert_eq!(
+        (
+            s(&resized["overlaps"][0]["what"]),
+            s(&resized["overlaps"][0]["name"])
+        ),
+        ("removed", "D")
+    );
+    // A copy of B a bar later: the copy wins, and B ends where it begins.
+    let copy = r.call("region.copy", json!({"region": b_id, "bar": 3}));
+    assert_eq!(s(&copy["overlaps"][0]["what"]), "trimmed");
+    assert_eq!(copy["overlaps"][0]["regions"], json!([b_id]));
+    assert_eq!(
+        f(&r.call("region.get", json!({"region": b_id}))["length_bars"]),
+        1.0
+    );
+    assert!(r.app.project.midi_overlaps().is_empty());
+    // The call was one undo step, with what it did to the other region in it.
+    r.call("project.undo", json!({}));
+    let regions = &r.app.project.tracks[0].regions;
+    assert_eq!(regions.len(), 2);
+    assert!(regions.iter().any(|x| x.name == "B" && x.len_bars == 8.0));
+    assert!(r.app.project.midi_overlaps().is_empty());
 }
 
 #[test]
@@ -1857,6 +2165,19 @@ fn socket_dir() -> tempfile::TempDir {
         .unwrap()
 }
 
+#[test]
+fn an_explicit_headless_socket_survives_the_first_frame_without_changing_the_default() {
+    let dir = socket_dir();
+    let path = dir.path().join("headless.sock");
+    let mut app = super::headless::app_without_window(None);
+    assert!(!app.ui.control_allowed);
+    super::headless::attach_socket(&mut app, Control::start_at(&path, false).unwrap());
+    app.updates(&egui::Context::default());
+    assert!(app.control.as_ref().is_some_and(|c| c.core.headless));
+    assert!(UnixStream::connect(&path).is_ok());
+    assert!(!crate::UiState::new().control_allowed);
+}
+
 /// The app with its control socket at `path`, pumped by the calling thread.
 struct Live {
     app: App,
@@ -2134,6 +2455,129 @@ fn a_socket_left_by_a_run_that_is_gone_is_replaced_and_a_live_one_is_not() {
 }
 
 #[test]
+fn a_tracks_midi_input_and_outputs_are_read_set_and_undone() {
+    let mut r = Rig::new();
+    // An instrument track: its input is All until set.
+    let m = r.call("track.midi", json!({"track": 1}));
+    assert_eq!(
+        m["input"],
+        json!({"port": null, "channel": 0, "connected": null})
+    );
+    assert!(m.get("outputs").is_none(), "an instrument sends no MIDI");
+    // A device that is not connected is kept by name.
+    let m = r.call(
+        "track.set_midi_input",
+        json!({"track": 1, "port": "No Such Keyboard 4c1d", "channel": 3}),
+    );
+    assert_eq!(
+        m["input"],
+        json!({"port": "No Such Keyboard 4c1d", "channel": 3, "connected": false})
+    );
+    let io = r.app.project.tracks[0].midi_io.clone();
+    assert_eq!(
+        (io.in_port.as_deref(), io.in_channel),
+        (Some("No Such Keyboard 4c1d"), 3)
+    );
+    // It is listed with the ports, as not connected, with the track that names it.
+    let inputs = r.call("midi.inputs", json!({}));
+    let named = inputs["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "No Such Keyboard 4c1d")
+        .expect("listed");
+    assert_eq!(
+        (&named["connected"], &named["open"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(named["tracks"].as_array().unwrap().len(), 1);
+    // Only what is named changes; "all" is All.
+    let m = r.call(
+        "track.set_midi_input",
+        json!({"track": 1, "channel": "all"}),
+    );
+    assert_eq!(s(&m["input"]["port"]), "No Such Keyboard 4c1d");
+    assert_eq!(f(&m["input"]["channel"]), 0.0);
+    let m = r.call("track.set_midi_input", json!({"track": 1, "port": "all"}));
+    assert!(m["input"]["port"].is_null());
+    r.err("track.set_midi_input", json!({"track": 1, "channel": 17}));
+    r.err("track.set_midi_input", json!({"track": 1, "port": 5}));
+    assert_eq!(r.call("project.undo", json!({}))["done"], json!(true));
+    assert_eq!(
+        r.app.project.tracks[0].midi_io.in_port.as_deref(),
+        Some("No Such Keyboard 4c1d"),
+        "one step back"
+    );
+    // The track list says the same.
+    let listed = r.call("track.get", json!({"track": 1}));
+    assert_eq!(s(&listed["midi_input"]["port"]), "No Such Keyboard 4c1d");
+
+    // An External MIDI track: several destinations, the first one its port and channel.
+    let ext = r.call(
+        "track.add",
+        json!({"kind": "external_midi", "name": "Layer"}),
+    );
+    let id = s(&ext["id"]).to_string();
+    let m = r.call(
+        "track.set_midi_outputs",
+        json!({"track": id, "outputs": [
+            {"port": "Synth A", "channel": 1},
+            {"port": "Synth B", "channel": 1},
+            {"port": "Synth A", "channel": 2},
+            {"port": "Synth A", "channel": 1},
+        ]}),
+    );
+    assert_eq!(
+        m["outputs"],
+        json!([
+            {"port": "Synth A", "channel": 1},
+            {"port": "Synth B", "channel": 1},
+            {"port": "Synth A", "channel": 2},
+        ]),
+        "the repeat counts once"
+    );
+    let t = r.app.project.tracks.last().unwrap();
+    assert_eq!(
+        (t.midi_port.as_deref(), t.midi_channel),
+        (Some("Synth A"), 1)
+    );
+    assert_eq!(t.midi_io.outs.len(), 2);
+    let outs = r.call("midi.outputs", json!({}));
+    let b = outs["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Synth B")
+        .expect("listed");
+    assert_eq!(b["tracks"], json!([id]));
+    // Wrong lists are refused and change nothing.
+    r.err(
+        "track.set_midi_outputs",
+        json!({"track": id, "outputs": [{"channel": 2}]}),
+    );
+    r.err(
+        "track.set_midi_outputs",
+        json!({"track": id, "outputs": [{"port": "X", "channel": 0}]}),
+    );
+    let nine: Vec<Value> = (1..=9)
+        .map(|n| json!({"port": "X", "channel": n}))
+        .collect();
+    r.err(
+        "track.set_midi_outputs",
+        json!({"track": id, "outputs": nine}),
+    );
+    r.err("track.set_midi_outputs", json!({"track": 1, "outputs": []}));
+    assert_eq!(r.app.project.tracks.last().unwrap().midi_io.outs.len(), 2);
+    // None at all.
+    let m = r.call(
+        "track.set_midi_outputs",
+        json!({"track": id, "outputs": []}),
+    );
+    assert_eq!(m["outputs"], json!([]));
+    assert_eq!(r.app.project.tracks.last().unwrap().midi_port, None);
+}
+
+#[test]
 fn midi_fx_and_the_arpeggiator_are_set_by_name_and_undone() {
     use crate::midi_fx::MidiFx;
     let mut r = Rig::new();
@@ -2319,6 +2763,122 @@ fn kits_are_found_read_and_loaded_into_a_rack() {
     );
     r.call("ui.window", json!({"id": "kits", "open": true}));
     assert!(r.app.ui.kits.open);
+}
+
+/// One drum swapped for the same drum of another kit: kits.samples_of_class lists the other
+/// kits' samples of a channel's class, and kits.assign puts one on the channel, whose class,
+/// level, pan, mute, solo and hits stay. One Undo step.
+#[test]
+fn one_drum_is_swapped_for_the_same_drum_of_another_kit() {
+    let lib = tempfile::tempdir().unwrap();
+    for rel in [
+        "Machines/808/BD.wav",
+        "Machines/808/SD.wav",
+        "Machines/808/CP.wav",
+        "Machines/909/Kick.wav",
+        "Machines/909/Clap 1.wav",
+        "Machines/909/Clap 2.wav",
+        "Machines/Linn/kick.wav",
+        "Machines/Linn/snare.wav",
+        "Packs/Trap/clap.wav",
+        "Packs/Trap/hat.wav",
+    ] {
+        let path = lib.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tone: Vec<f32> = (0..2000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let stereo: Vec<f32> = tone.iter().flat_map(|s| [*s, *s]).collect();
+        prowave_engine::write_wav(&path, &stereo, 44_100).unwrap();
+    }
+    let root = lib.path().to_string_lossy().into_owned();
+    let mut r = Rig::new();
+    r.call("kits.folders", json!({"folders": [root]}));
+    let rack = r.call("kits.load", json!({"path": format!("{root}/Machines/808")}));
+    assert_eq!(s(&rack["channels"][2]["class"]), "clap");
+    for step in [5, 13] {
+        r.call("rack.hit", json!({"channel": 3, "step": step, "vel": 90}));
+    }
+    r.call("rack.hit", json!({"channel": 1, "step": 1}));
+    r.call(
+        "rack.mix",
+        json!({"channel": 3, "gain_db": -6.0, "pan": 0.25, "mute": true, "solo": true}),
+    );
+    // The clap channel is offered claps, from the other kits that have any, a kit at a time:
+    // not its own kit (808), not a kit without a clap (Linn), no kick or hat.
+    let found = r.call("kits.samples_of_class", json!({"channel": 3}));
+    assert_eq!(s(&found["class"]), "clap");
+    assert_eq!(s(&found["from"]), "library");
+    assert_eq!(found["total"], 2);
+    assert_eq!(found["unread"], 0);
+    let kits = found["kits"].as_array().unwrap();
+    let names: Vec<&str> = kits.iter().map(|k| s(&k["name"])).collect();
+    assert_eq!(names, ["909", "Trap"]);
+    let claps: Vec<&str> = kits[0]["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| s(&c["name"]))
+        .collect();
+    assert_eq!(claps, ["Clap 1", "Clap 2"]);
+    assert_eq!(kits[1]["samples"].as_array().unwrap().len(), 1);
+    // By class, without a channel; and a page of it.
+    let kicks = r.call("kits.samples_of_class", json!({"class": "kick"}));
+    let names: Vec<&str> = kicks["kits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| s(&k["name"]))
+        .collect();
+    assert_eq!(names, ["909", "Linn"]);
+    let page = r.call(
+        "kits.samples_of_class",
+        json!({"class": "clap", "limit": 1, "offset": 1}),
+    );
+    assert_eq!(page["total"], 2);
+    assert_eq!(s(&page["kits"][0]["name"]), "Trap");
+    assert_eq!(
+        r.err("kits.samples_of_class", json!({})).code,
+        Code::InvalidParams
+    );
+    assert_eq!(
+        r.err("kits.samples_of_class", json!({"class": "cowbell"}))
+            .code,
+        Code::InvalidParams
+    );
+    assert_eq!(
+        r.err("kits.samples_of_class", json!({"channel": 40})).code,
+        Code::NotFound
+    );
+    // The swap: the second clap of the 909 on channel 3. Only that channel's sample changes.
+    let before = r.call("rack.get", json!({}));
+    let ti = r.app.project.selected_track;
+    let notes_before = r.app.project.tracks[ti].regions[0].notes.clone();
+    assert_eq!(notes_before.len(), 3);
+    let file = s(&kits[0]["samples"][1]["file"]).to_string();
+    r.call("kits.assign", json!({"file": file, "channel": 3}));
+    let after = r.call("rack.get", json!({}));
+    assert_eq!(r.app.project.tracks[ti].regions[0].notes, notes_before);
+    let state = crate::channel_rack::rack_state(&r.app.project, ti).unwrap();
+    let ch = &state.channels[2];
+    assert_eq!(
+        (ch.name.as_str(), ch.path.as_str()),
+        ("Clap 2", file.as_str())
+    );
+    assert_eq!(ch.class, crate::kit_classify::DrumClass::Clap);
+    assert_eq!(
+        (ch.gain_db, ch.pan, ch.mute, ch.solo),
+        (-6.0, 0.25, true, true)
+    );
+    // Everything rack.get tells is as it was, but that channel's sample.
+    let mut expect = before.clone();
+    for key in ["name", "path"] {
+        expect["channels"][2][key] = after["channels"][2][key].clone();
+    }
+    assert_ne!(before, after);
+    assert_eq!(expect, after);
+    // One Undo step takes the old clap back, with the hits still there.
+    assert_eq!(r.call("project.undo", json!({}))["done"], json!(true));
+    assert_eq!(r.call("rack.get", json!({})), before);
+    assert_eq!(r.app.project.tracks[ti].regions[0].notes, notes_before);
 }
 
 /// rack.offset: each drum class's own share of its offsets, under the rack's offset amount;

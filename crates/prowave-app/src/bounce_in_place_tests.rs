@@ -416,6 +416,155 @@ fn tracks_in_place_bounces_every_region_of_the_selected_track_and_mutes_it() {
     assert!(peak(&read(&file_of(&p, 1, 0))) > 0.1);
 }
 
+/// Cycle on from the middle of bar 2 to the middle of bar 4 (beats 6 to 14): Tracks in Place
+/// bounces that range only. The file is two bars long, the new region starts at the left
+/// locator, and Mute cuts the source regions at the locators and mutes the pieces inside:
+/// the track itself plays on, with what is outside the range.
+#[test]
+fn tracks_in_place_with_cycle_on_bounces_the_cycle_range_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (noise(BAR, 61), noise(BAR, 63));
+    let mut p = project(dir.path(), &one, &two);
+    let mut s = crate::UiState::new();
+    p.selected_track = 0;
+    p.cycle = true;
+    p.cycle_start = 6.0;
+    p.cycle_end = 14.0;
+    assert_eq!(cycle_range(&p, What::Tracks), Some((6.0, 14.0)));
+    let options = Options {
+        source: Source::Mute,
+        bypass: true,
+        tail: false,
+        ..Options::default()
+    };
+    let req = request(&p, What::Tracks, options, &[]);
+    let done = run(&mut p, &req, &dir.path().join("media"), &mut s.tracks).unwrap();
+    assert_eq!(done.made, vec![(1, 0)]);
+    let new = &p.tracks[1];
+    assert_eq!(new.regions.len(), 1);
+    assert_eq!(
+        (new.regions[0].start_bar, new.regions[0].len_bars),
+        (2.5, 2.0),
+        "the region lies on the cycle range"
+    );
+    let got = read(&file_of(&p, 1, 0));
+    assert_eq!(got.len(), BAR * 2 * 2, "the file is as long as the range");
+    // The second half of A, a bar of nothing, the first half of B.
+    assert!(difference(&got[..BAR], &one[BAR..]) < 2.0e-7);
+    assert!(peak(&got[BAR..BAR * 3]) < 1.0e-6);
+    assert!(difference(&got[BAR * 3..], &two[..BAR]) < 2.0e-7);
+    // The source: not muted as a track; cut at the locators, the inside muted.
+    let src = &p.tracks[0];
+    assert!(!src.mute, "the track plays on outside the range");
+    let pieces: Vec<(f32, f32, bool)> = src
+        .regions
+        .iter()
+        .map(|r| (r.start_bar, r.len_bars, r.params.mute))
+        .collect();
+    assert_eq!(
+        pieces,
+        vec![
+            (2.0, 0.5, false),
+            (2.5, 0.5, true),
+            (4.0, 0.5, true),
+            (4.5, 0.5, false)
+        ]
+    );
+    // The right piece of A plays on from the same place in its file.
+    assert!((src.regions[1].params.offset_secs - 1.0).abs() < 1.0e-9);
+    assert!(p.cycle, "the project's own Cycle is left on");
+}
+
+/// With Leave the source is not touched by a cycle-bounded bounce, and with the tail on the
+/// file is at least the range long.
+#[test]
+fn tracks_in_place_with_cycle_on_and_leave_keeps_the_source_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = project(dir.path(), &noise(BAR, 65), &noise(BAR, 67));
+    let mut s = crate::UiState::new();
+    p.selected_track = 0;
+    p.cycle = true;
+    p.cycle_start = 4.0;
+    p.cycle_end = 8.0;
+    let before = p.tracks[0].clone();
+    let req = request(&p, What::Tracks, Options::default(), &[]);
+    run(&mut p, &req, &dir.path().join("media"), &mut s.tracks).unwrap();
+    assert_eq!(p.tracks[0].regions.len(), before.regions.len());
+    assert!(!p.tracks[0].mute);
+    assert!(p.tracks[0].regions.iter().all(|r| !r.params.mute));
+    let new = &p.tracks[1].regions[0];
+    assert_eq!(new.start_bar, 2.0);
+    assert!(new.len_bars >= 1.0, "the range and the Delay's tail");
+    assert!(read(&file_of(&p, 1, 0)).len() >= BAR * 2);
+}
+
+/// Cycle off, or another command: nothing looks at the locators.
+#[test]
+fn the_cycle_range_is_for_tracks_in_place_with_cycle_on_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (noise(BAR, 69), noise(BAR, 71));
+    let mut p = project(dir.path(), &one, &two);
+    let mut s = crate::UiState::new();
+    p.selected_track = 0;
+    p.cycle_start = 6.0;
+    p.cycle_end = 14.0;
+    let options = Options {
+        source: Source::Mute,
+        bypass: true,
+        tail: false,
+        ..Options::default()
+    };
+    // Cycle off: the whole track, and the track is muted, as it always was.
+    p.cycle = false;
+    assert_eq!(cycle_range(&p, What::Tracks), None);
+    let mut off = p.clone();
+    let req = request(&off, What::Tracks, options.clone(), &[]);
+    run(&mut off, &req, &dir.path().join("off"), &mut s.tracks).unwrap();
+    assert!(off.tracks[0].mute);
+    assert_eq!(off.tracks[0].regions.len(), 2);
+    assert_eq!(
+        (
+            off.tracks[1].regions[0].start_bar,
+            off.tracks[1].regions[0].len_bars
+        ),
+        (2.0, 3.0)
+    );
+    assert_eq!(read(&file_of(&off, 1, 0)).len(), BAR * 3 * 2);
+    // Cycle on, Regions in Place: the region's own span.
+    p.cycle = true;
+    for what in [What::Regions, What::Join, What::Convert] {
+        assert_eq!(cycle_range(&p, what), None);
+    }
+    let req = request(&p, What::Regions, options, &[(0, 0)]);
+    run(&mut p, &req, &dir.path().join("on"), &mut s.tracks).unwrap();
+    assert_eq!(
+        (
+            p.tracks[1].regions[0].start_bar,
+            p.tracks[1].regions[0].len_bars
+        ),
+        (2.0, 1.0)
+    );
+    assert!(difference(&read(&file_of(&p, 1, 0)), &one) < 2.0e-7);
+    assert!(p.tracks[0].regions[0].params.mute);
+    assert_eq!(p.tracks[0].regions.len(), 2);
+}
+
+/// A cycle range the track has nothing in: no bounce, and nothing changes.
+#[test]
+fn tracks_in_place_needs_a_region_in_the_cycle_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = project(dir.path(), &noise(BAR, 73), &noise(BAR, 75));
+    p.selected_track = 0;
+    p.cycle = true;
+    p.cycle_start = 40.0;
+    p.cycle_end = 48.0;
+    let req = request(&p, What::Tracks, Options::default(), &[]);
+    let media = dir.path().join("media");
+    let e = Run::start(&p, &req, SR, &media).err().unwrap();
+    assert!(e.contains("cycle range"), "{e}");
+    assert_eq!(p.tracks.len(), 2);
+}
+
 #[test]
 fn a_project_changed_during_the_bounce_is_left_alone_and_no_file_is_kept() {
     let dir = tempfile::tempdir().unwrap();

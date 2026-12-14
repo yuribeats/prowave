@@ -348,13 +348,11 @@ mod tests {
         assert_eq!(places(&r, 1), at(&[("D", 3.0, 4.0)]), "another track");
         one_step(&mut r, &mut hist, before);
         // B's start two bars earlier: A can go only one bar, to the start of the project, and
-        // B overlaps it by the other bar.
+        // B would overlap it by the other bar. MIDI regions never overlap: B, the one that
+        // was resized, wins, and A, under it from end to end, goes (`midi_overlap.rs`).
         let (from, to) = (grip(&r, 8.0, 0, false), grip(&r, 0.0, 0, false));
         r.drag(from, to, Modifiers::NONE);
-        assert_eq!(
-            places(&r, 0),
-            at(&[("A", 1.0, 2.0), ("B", 1.0, 4.0), ("C", 6.0, 7.0)])
-        );
+        assert_eq!(places(&r, 0), at(&[("B", 1.0, 4.0), ("C", 6.0, 7.0)]));
         // Shorter at the start: the ones before it move later, so they stay butted.
         let mut r = rig();
         r.s.tracks.drag_mode = DragMode::ShuffleR;
@@ -492,15 +490,14 @@ mod tests {
         ));
         let mut hist = History::new(&r.p);
         let before = places(&r, 0);
-        // Option-[: C starts where A ends (over B, which stays); D is alone on its track.
+        // Option-[: C starts where A ends, which is where B is: C was placed and wins, and B,
+        // under it from end to end, goes (`midi_overlap.rs`). D is alone on its track.
         r.tap(Key::OpenBracket, Modifiers::ALT);
-        assert_eq!(
-            places(&r, 0),
-            at(&[("A", 2.0, 3.0), ("B", 3.0, 4.0), ("C", 3.0, 4.0)])
-        );
+        assert_eq!(places(&r, 0), at(&[("A", 2.0, 3.0), ("C", 3.0, 4.0)]));
         assert_eq!(places(&r, 1), at(&[("D", 3.0, 4.0)]));
         one_step(&mut r, &mut hist, before);
-        // Option-]: A ends where C starts.
+        // Option-]: A ends where C starts. (B is back; the selection is as it was.)
+        r.s.tracks.select_many(&[(0, 0), (0, 2), (1, 0)]);
         r.tap(Key::CloseBracket, Modifiers::ALT);
         assert_eq!(
             places(&r, 0),

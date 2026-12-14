@@ -97,6 +97,7 @@ pub fn import_audio(p: &mut Project, path: &Path, ctx: &egui::Context) -> Result
         folded: false,
         hidden: false,
         vca: None,
+        key_id: 0,
         midi_port: None,
         soundfont: None,
         au_instrument: None,
@@ -105,6 +106,7 @@ pub fn import_audio(p: &mut Project, path: &Path, ctx: &egui::Context) -> Result
         midi_channel: 1,
         midi_program: None,
         midi_bank: None,
+        midi_io: crate::midi_routing::TrackMidi::default(),
         midi_fx: Vec::new(),
     });
     p.selected_track = p.tracks.len() - 1;

@@ -2,6 +2,7 @@
 //! Files), its progress display, and the frame's part of a running bounce (`bounce.rs` does
 //! the work). The control interface starts and watches bounces through here too.
 use crate::bounce::{self, Depth, Format, Job, Progress, Report, Settings};
+use crate::debug_log::{self, Area};
 use crate::hw::{self, Cap};
 use crate::i18n::{tr, trf};
 use crate::model::Project;
@@ -124,7 +125,10 @@ pub fn start(app: &mut crate::App, settings: Settings) -> Result<u64, String> {
         return Err(tr("A bounce is already running").to_string());
     }
     let rate = app.sync.as_ref().map_or(48_000, |s| s.engine.sample_rate());
-    let job = Job::start(&app.project, rate, settings)?;
+    let job = Job::start(&app.project, rate, settings).inspect_err(|e| {
+        debug_log::error(Area::Bounce, format!("bounce not started: {e}"));
+    })?;
+    debug_log::info(Area::Bounce, job.start_line(&app.project, "bounce"));
     let b = &mut app.ui.bounce;
     b.serial += 1;
     b.job = Some(job);
@@ -136,25 +140,29 @@ pub fn start(app: &mut crate::App, settings: Settings) -> Result<u64, String> {
 /// moves the running bounce on.
 pub fn tend(app: &mut crate::App, ctx: &egui::Context) {
     if let Some(d) = app.ui.bounce.picked.take() {
-        let name = if app.project.name.trim().is_empty() {
-            "Bounce".to_string()
-        } else {
-            app.project.name.trim().to_string()
-        };
+        // The name and folder of the project's last bounce, else the project's name in the
+        // folder of the last bounce of any project, else in the project's own folder.
+        let (name, dir) = crate::bounce_target::proposal(
+            &app.project.name,
+            app.project.last_bounce.as_ref(),
+            crate::bounce_target::last_folder().as_deref(),
+            app.path.as_deref(),
+        );
         let ext = d.format.extension();
         let mut panel = rfd::FileDialog::new()
             .set_file_name(format!("{name}.{ext}"))
             .add_filter(d.format.name(), &[ext]);
-        if let Some(dir) = app.path.as_ref().and_then(|f| f.parent()) {
+        if let Some(dir) = dir {
             panel = panel.set_directory(dir);
         }
         if let Some(mut path) = panel.save_file() {
             if Format::of_path(&path) != Some(d.format) {
                 path.set_extension(ext);
             }
-            let settings = settings_of(&d, &app.project, path);
-            if let Err(e) = start(app, settings) {
-                app.ui.status = Some(trf("Bounce failed: {}", &[&e]));
+            let settings = settings_of(&d, &app.project, path.clone());
+            match start(app, settings) {
+                Ok(_) => crate::bounce_target::remember(&mut app.project, &path),
+                Err(e) => app.ui.status = Some(trf("Bounce failed: {}", &[&e])),
             }
         }
     }
@@ -171,6 +179,7 @@ pub fn tend(app: &mut crate::App, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         Some(result) => {
+            bounce::log_end("bounce", &result);
             let b = &mut app.ui.bounce;
             app.ui.status = Some(match &result {
                 Ok(r) => trf(
@@ -203,12 +212,33 @@ fn tend_in_place(app: &mut crate::App, ctx: &egui::Context) {
             let dir = crate::project_io::recordings_dir();
             match crate::bounce_in_place::Run::start(&app.project, &req, rate, &dir) {
                 Ok(run) => {
+                    debug_log::info(
+                        Area::Bounce,
+                        format!(
+                            "{:?} in place started: {} regions on {} tracks{}, files to {}",
+                            req.what,
+                            run.regions_bounced(),
+                            req.pieces.len(),
+                            if run.in_cycle() {
+                                ", held to the cycle range"
+                            } else {
+                                ""
+                            },
+                            dir.display()
+                        ),
+                    );
                     let b = &mut app.ui.bounce;
                     b.serial += 1;
                     b.in_place = Some(run);
                     b.result_open = false;
                 }
-                Err(e) => app.ui.status = Some(trf("Bounce failed: {}", &[&e])),
+                Err(e) => {
+                    debug_log::error(
+                        Area::Bounce,
+                        format!("{:?} in place not started: {e}", req.what),
+                    );
+                    app.ui.status = Some(trf("Bounce failed: {}", &[&e]));
+                }
             }
         }
     }
@@ -229,6 +259,13 @@ fn tend_in_place(app: &mut crate::App, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
         return;
     };
+    match &result {
+        Ok(done) => bounce::log_end(
+            &format!("{:?} in place", run.what()),
+            &Ok(done.report.clone()),
+        ),
+        Err(e) => bounce::log_end(&format!("{:?} in place", run.what()), &Err(e.clone())),
+    }
     let b = &mut app.ui.bounce;
     app.ui.status = Some(match &result {
         Ok(_) if run.what() == crate::bounce_in_place::What::Convert => trf(

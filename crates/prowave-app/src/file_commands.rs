@@ -1,6 +1,7 @@
 //! File > New… / Open… / Open Recent / Save / Save As… / Save A Copy As… / Revert to Saved:
 //! native dialogs (rfd), key commands and the "save changes?" and "revert?" prompts. Quitting
 //! with unsaved changes asks the same "save changes?" question.
+use crate::debug_log::{self, Area};
 use crate::i18n::{tr, trf};
 use crate::model::Project;
 use crate::start_screen::Template;
@@ -87,6 +88,8 @@ pub fn content(p: &Project) -> ProjectDoc {
     doc.selected_track = 0;
     // A pane dragged taller or shorter is kept with the next save but asks for none.
     doc.pane_heights.clear();
+    // So is where the project was last bounced to: a bounce is not an edit.
+    doc.last_bounce = None;
     doc
 }
 
@@ -121,6 +124,33 @@ pub(crate) enum Answer {
     Cancel,
 }
 
+/// The debug log's line for a save: the file, how long it took and how it went.
+fn log_save(
+    what: &str,
+    path: &Path,
+    written: &Result<project_io::Saved, prowave_project::ProjectError>,
+    began: std::time::Instant,
+) {
+    match written {
+        Ok(saved) => {
+            let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
+            debug_log::info(
+                Area::Project,
+                format!(
+                    "{what} {}: ok, {bytes} bytes, {} media files missing, {} ms",
+                    saved.path.display(),
+                    saved.missing.len(),
+                    began.elapsed().as_millis()
+                ),
+            );
+        }
+        Err(e) => debug_log::error(
+            Area::Project,
+            format!("{what} {}: failed: {e}", path.display()),
+        ),
+    }
+}
+
 impl App {
     /// Runs a File menu command. New / Open / Open Recent first ask what to do with unsaved
     /// changes, and Revert asks before throwing them away.
@@ -140,6 +170,49 @@ impl App {
             self.ui.ask_save = Some(cmd);
         } else {
             self.do_file_cmd(cmd, ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Opens the files the system asked for (Finder double-click, `open`, the Dock icon; see
+    /// open_documents.rs), unless a "save changes?" question is already up: then they wait.
+    pub fn open_requested_files(&mut self, ctx: &egui::Context) {
+        if self.ui.ask_save.is_some() {
+            return;
+        }
+        let paths = crate::open_documents::take();
+        if !paths.is_empty() {
+            self.open_files(paths, ctx);
+        }
+    }
+
+    /// A project is opened as File > Open Recent does (asking about unsaved changes first);
+    /// of several projects the last one wins (there is one window). Other files are imported
+    /// into the open project, as on the command line, when no project came with them.
+    pub(crate) fn open_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let is_project = |p: &PathBuf| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(prowave_project::EXTENSION))
+        };
+        match paths.iter().rfind(|p| is_project(p)) {
+            Some(project) => {
+                let same = |a: &Path, b: &Path| {
+                    a == b
+                        || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+                };
+                // Already the open project: nothing to do (macOS brings the window forward).
+                if self.path.as_deref().is_some_and(|open| same(open, project)) {
+                    return;
+                }
+                self.ui.recent_pick = Some(project.clone());
+                self.run_file_cmd(FileCmd::OpenRecent, ctx);
+            }
+            None => {
+                self.ui.chooser = None;
+                for path in &paths {
+                    self.import(path, ctx);
+                }
+            }
         }
         ctx.request_repaint();
     }
@@ -301,7 +374,25 @@ impl App {
 
     /// Opens `path`, replacing the current project (no prompt; callers ask first).
     pub fn open(&mut self, path: &Path, ctx: &egui::Context) {
-        match project_io::open_project(path, ctx) {
+        let began = std::time::Instant::now();
+        let opened = project_io::open_project(path, ctx);
+        match &opened {
+            Ok((p, warnings)) => debug_log::info(
+                Area::Project,
+                format!(
+                    "open {}: ok, {} tracks, {} media files missing, {} ms",
+                    path.display(),
+                    p.tracks.len(),
+                    warnings.len(),
+                    began.elapsed().as_millis()
+                ),
+            ),
+            Err(e) => debug_log::error(
+                Area::Project,
+                format!("open {}: failed: {e}", path.display()),
+            ),
+        }
+        match opened {
             Ok((p, warnings)) => {
                 self.replace(p, Some(path.to_path_buf()));
                 self.ui.recent.add(path);
@@ -354,7 +445,10 @@ impl App {
     /// state and Open Recent stay as they were.
     pub fn save_copy_to(&mut self, path: &Path) -> bool {
         self.plugins.save_states(&mut self.project);
-        match project_io::write_project(&self.project, path, false) {
+        let began = std::time::Instant::now();
+        let written = project_io::write_project(&self.project, path, false);
+        log_save("save a copy", path, &written, began);
+        match written {
             Ok(project_io::Saved { path, missing }) => {
                 self.ui.status = Some(trf("saved a copy: {}", &[&path.display()]));
                 self.report_missing(&missing);
@@ -369,7 +463,10 @@ impl App {
 
     pub fn save_to(&mut self, path: &Path) -> bool {
         self.plugins.save_states(&mut self.project);
-        match project_io::write_project(&self.project, path, true) {
+        let began = std::time::Instant::now();
+        let written = project_io::write_project(&self.project, path, true);
+        log_save("save", path, &written, began);
+        match written {
             Ok(project_io::Saved { path, missing }) => {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     self.project.name = stem.to_string();
@@ -440,10 +537,32 @@ impl App {
         self.drop_recovery_copy();
         // A new song revision makes `EngineSync` rebuild and swap the engine's song.
         p.song_rev = self.project.song_rev.wrapping_add(1);
+        // A project saved with MIDI regions on top of each other: nothing is deleted. Loops
+        // stop at the next region and overlapping regions become one with the notes of all
+        // (`midi_overlap.rs`). The file is as it was until the project is saved.
+        let merged = p.merge_all_midi_overlaps();
+        debug_log::info(
+            Area::Project,
+            format!(
+                "project in the window: \"{}\" ({}), {} tracks",
+                p.name,
+                path.as_ref()
+                    .map_or_else(|| "new, no file".to_string(), |f| f.display().to_string()),
+                p.tracks.len()
+            ),
+        );
         self.project = p;
         self.path = path;
         self.saved = content(&self.project);
         self.ui.reset_views();
+        // Another project's tempo is not a tempo change for this one's audio.
+        self.ui.flex.auto.forget();
+        if !merged.is_empty() {
+            self.ui.status = Some(trf(
+                "Overlapping MIDI regions merged or loops shortened: {}",
+                &[&merged.changes.len()],
+            ));
+        }
         // Undo stays within one project.
         self.history.reset(&self.project);
         // A project is open now, so the Project Chooser has done its job.
@@ -471,6 +590,7 @@ pub(crate) mod tests {
             shots: None,
             frames_since_record: 0,
             midi: None,
+            controllers: None,
             midi_out: None,
             mtc_in: None,
             clock_in: crate::clock_in::ClockIn::default(),
@@ -738,6 +858,39 @@ pub(crate) mod tests {
         a.do_file_cmd(FileCmd::OpenRecent, &ctx);
         assert_ne!(a.project.tempo, 61.0);
         assert!(a.ui.recent_pick.is_none());
+    }
+
+    #[test]
+    fn a_file_the_system_opens_asks_about_unsaved_changes_like_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut a = app();
+        a.project.tempo = 97.0;
+        assert!(a.save_to(&dir.path().join("Finder")));
+        let file = dir.path().join("Finder.prowave");
+
+        // Clean project: the file opens straight away.
+        let mut clean = app();
+        clean.open_files(vec![file.clone()], &ctx);
+        assert_eq!(clean.path.as_deref(), Some(file.as_path()));
+        assert_eq!(clean.project.tempo, 97.0);
+        assert!(clean.ui.recent_pick.is_none());
+
+        // Already open: nothing happens, even with changes.
+        clean.project.tempo = 50.0;
+        clean.open_files(vec![file.clone()], &ctx);
+        assert!(clean.ui.ask_save.is_none());
+        assert_eq!(clean.project.tempo, 50.0);
+
+        // Unsaved changes: the save prompt, then the file on "Don't Save".
+        let mut dirty = app();
+        dirty.project.tempo = 61.0;
+        dirty.open_files(vec![dir.path().join("x.wav"), file.clone()], &ctx);
+        assert_eq!(dirty.ui.ask_save, Some(FileCmd::OpenRecent));
+        assert_eq!(dirty.project.tempo, 61.0, "not replaced until answered");
+        dirty.answer_save_prompt(FileCmd::OpenRecent, Answer::DontSave, &ctx);
+        assert_eq!(dirty.project.tempo, 97.0);
+        assert_eq!(dirty.path.as_deref(), Some(file.as_path()));
     }
 
     #[test]

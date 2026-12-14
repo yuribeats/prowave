@@ -193,6 +193,11 @@ impl Vst3Window {
         self.window.isVisible()
     }
 
+    /// Whether this plug-in window currently has keyboard/key focus.
+    pub fn is_focused(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
     /// Keeps the window and the view in step. A window the user resized (or that entered or
     /// left full screen) gives a view that can resize its new size, as the view constrains
     /// it; otherwise the window follows the size the view reports, at 1:1 (a fixed-size view

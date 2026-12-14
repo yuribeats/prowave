@@ -36,6 +36,14 @@ impl EngineMode {
         }
     }
 
+    /// Its name in the debug log and in `debug.info`.
+    pub fn name(self) -> &'static str {
+        match self {
+            EngineMode::Record => "record",
+            EngineMode::Mix => "mix",
+        }
+    }
+
     /// The label on the switch.
     pub fn label(self) -> &'static str {
         match self {
@@ -55,6 +63,9 @@ pub struct Modes {
     pub process: [u32; 2],
     /// Arming a track in MIX switches to RECORD.
     pub auto_record: bool,
+    /// Record > Record MIDI While Playing: what is played on a MIDI track while the song plays
+    /// becomes a region without Record (see `recorder.rs`).
+    pub record_played: bool,
     /// The tracks that were armed last frame (to see a track being armed).
     armed: Vec<bool>,
 }
@@ -66,6 +77,7 @@ impl Default for Modes {
             io: [64, 1024],
             process: [PROCESS_BUFFER_SMALL, PROCESS_BUFFER_LARGE],
             auto_record: true,
+            record_played: true,
             armed: Vec::new(),
         }
     }
@@ -100,7 +112,7 @@ impl Modes {
     /// The settings as saved: one `key = value` line each.
     pub fn to_text(&self) -> String {
         format!(
-            "mode = {}\nrecord-io = {}\nmix-io = {}\nrecord-process = {}\nmix-process = {}\nauto-record = {}\n",
+            "mode = {}\nrecord-io = {}\nmix-io = {}\nrecord-process = {}\nmix-process = {}\nauto-record = {}\nrecord-midi-while-playing = {}\n",
             match self.mode {
                 EngineMode::Record => "record",
                 EngineMode::Mix => "mix",
@@ -110,6 +122,7 @@ impl Modes {
             self.process[0],
             self.process[1],
             self.auto_record,
+            self.record_played,
         )
     }
 
@@ -133,6 +146,7 @@ impl Modes {
                 "record-process" => m.process[0] = num.filter(pb_ok).unwrap_or(m.process[0]),
                 "mix-process" => m.process[1] = num.filter(pb_ok).unwrap_or(m.process[1]),
                 "auto-record" => m.auto_record = v != "false",
+                "record-midi-while-playing" => m.record_played = v != "false",
                 _ => {}
             }
         }
@@ -177,6 +191,15 @@ pub fn set_mode(s: &mut crate::UiState, mode: EngineMode) {
     s.low_latency = mode == EngineMode::Record;
     crate::audio_rec::set_low_latency(s.low_latency);
     s.modes.save();
+    crate::debug_log::info(
+        crate::debug_log::Area::Audio,
+        format!(
+            "engine mode {} (I/O buffer {} frames, process buffer {} frames)",
+            mode.name(),
+            s.io_buffer,
+            s.process_buffer
+        ),
+    );
 }
 
 /// The RECORD / MIX switch was clicked (or its key command pressed).
@@ -206,6 +229,12 @@ pub fn set_process_buffer(s: &mut crate::UiState, frames: u32) {
 /// Record > Switch to Record Mode When Arming.
 pub fn toggle_auto_record(s: &mut crate::UiState) {
     s.modes.auto_record = !s.modes.auto_record;
+    s.modes.save();
+}
+
+/// Record > Record MIDI While Playing.
+pub fn toggle_record_played(s: &mut crate::UiState) {
+    s.modes.record_played = !s.modes.record_played;
     s.modes.save();
 }
 
@@ -277,6 +306,7 @@ mod tests {
             io: [32, 512],
             process: [512, 256],
             auto_record: false,
+            record_played: false,
             armed: Vec::new(),
         };
         assert_eq!(Modes::from_text(&m.to_text()), m);

@@ -1259,6 +1259,30 @@ pub fn open(dir: Option<&Path>, entry: &KitEntry, stop: &AtomicBool) -> Opened {
     }
 }
 
+/// The kit `entry` stands for from what is kept alone, the disk of its folder never read (the
+/// channels' menus, which must not wait for a share): from its kept listing in `dir` (a pool:
+/// from those of its members that have one). `None` when nothing of it is kept yet. With
+/// nowhere to keep listings (`dir` is `None`) the folder is read, as [`open`] reads it.
+pub fn open_kept(dir: Option<&Path>, entry: &KitEntry, stop: &AtomicBool) -> Option<Kit> {
+    let Some(dir) = dir else {
+        return Some(open(None, entry, stop).kit);
+    };
+    let listing = if entry.is_pool() {
+        let parts: Vec<(String, Listing)> = entry
+            .members
+            .iter()
+            .filter_map(|m| load_listing(dir, &join(&entry.path, m)).map(|l| (m.clone(), l)))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Listing::merged(parts)
+    } else {
+        load_listing(dir, &entry.path)?
+    };
+    Some(listing.kit(Path::new(&entry.path)))
+}
+
 // ------------------------------------------------------------------------------- the worker
 
 /// Scans `folders`: the kits as found, with what the cache knew of them (their files read,

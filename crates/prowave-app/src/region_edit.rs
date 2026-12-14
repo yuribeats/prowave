@@ -82,6 +82,8 @@ pub(crate) fn paste_at_playhead(p: &mut Project, v: &mut TracksView, clip: &Regi
         });
         made.push((t, track.regions.len() - 1));
     }
+    // The pasted MIDI regions win over the ones they land on (`midi_overlap.rs`).
+    let (_, made) = p.settle_midi_placed(&made);
     v.select_many(&made);
     p.song_rev += 1;
 }
@@ -256,7 +258,13 @@ pub(crate) fn join_selected(p: &mut Project, v: &mut TracksView) {
     let mut made = Vec::new();
     for (t, rs) in join_groups(p, v) {
         if let Some(at) = p.join_group(t, &rs) {
-            made.push((t, at));
+            // A MIDI region that lay between the joined ones is now under the joined region:
+            // it is merged in, its notes kept (`midi_overlap.rs`).
+            let merged = p.merge_midi_overlaps(t, None);
+            for m in made.iter_mut().filter(|m: &&mut (usize, usize)| m.0 == t) {
+                m.1 = merged.follow(t, m.1).unwrap_or(m.1);
+            }
+            made.push((t, merged.follow(t, at).unwrap_or(at)));
         }
     }
     if !made.is_empty() {
@@ -488,7 +496,16 @@ pub(crate) fn pencil_region(p: &mut Project, t: usize, start: f64) -> Option<usi
     }
     let name = track.name.clone();
     let start_bar = p.beats_to_bar(start) as f32 + 1.0;
-    let end_bar = p.beats_to_bar(start + p.bar_len_at(start)) as f32 + 1.0;
+    // One bar, or up to the MIDI region that begins before the bar is over: the new region
+    // takes nothing from the one after it.
+    let next = track
+        .regions
+        .iter()
+        .filter(|r| !r.is_audio())
+        .map(|r| p.region_start_beats(r))
+        .filter(|s| *s > start + 1e-3)
+        .fold(f64::INFINITY, f64::min);
+    let end_bar = p.beats_to_bar((start + p.bar_len_at(start)).min(next)) as f32 + 1.0;
     let region = crate::model::Region {
         name,
         start_bar,
@@ -504,7 +521,8 @@ pub(crate) fn pencil_region(p: &mut Project, t: usize, start: f64) -> Option<usi
     let regions = &mut p.tracks[t].regions;
     regions.push(region);
     p.song_rev += 1;
-    Some(p.tracks[t].regions.len() - 1)
+    let made = p.tracks[t].regions.len() - 1;
+    p.settle_midi_overlaps(t, &[made]).follow(t, made)
 }
 
 /// Grid used by Functions > Quantize when the region's Quantize setting is Off: 1/16 note.
@@ -657,19 +675,42 @@ mod tests {
     #[test]
     fn copy_paste_puts_the_regions_at_the_playhead_keeping_their_spacing() {
         let (mut p, mut v) = rig();
-        second_region(&mut p, 3.0); // two bars after the first
+        second_region(&mut p, 6.0); // five bars after the first
         v.select_many(&[(0, 0), (0, 1)]);
         let mut clip = Vec::new();
         assert!(!can_paste(&p, &clip));
         assert!(copy_selected(&p, &v, &mut clip));
         assert_eq!(clip.len(), 2);
-        p.position_beats = 16.0; // bar 5
+        p.position_beats = 32.0; // bar 9
         paste_at_playhead(&mut p, &mut v, &clip);
         let regions = &p.tracks[0].regions;
         assert_eq!(regions.len(), 4);
-        assert_eq!(regions[2].start_bar, 5.0);
-        assert_eq!(regions[3].start_bar, 7.0, "the same two bars apart");
+        assert_eq!(regions[2].start_bar, 9.0);
+        assert_eq!(regions[3].start_bar, 14.0, "the same five bars apart");
         assert_eq!(v.selection().len(), 2);
+        // Pasted onto regions that are there, the pasted ones win (`midi_overlap.rs`): at bar
+        // 3 the copies (bars 3-7 and 8-10) take the end of the first region (bars 1-5), the
+        // start of the second (bars 6-8) and the start of the first pasted one (bars 9-13).
+        p.position_beats = 8.0;
+        paste_at_playhead(&mut p, &mut v, &clip);
+        crate::midi_overlap::assert_settled(&p);
+        let at: Vec<(f32, f32)> = p.tracks[0]
+            .regions
+            .iter()
+            .map(|r| (r.start_bar, r.len_bars))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                (1.0, 2.0),
+                (7.0, 1.0),
+                (10.0, 3.0),
+                (14.0, 2.0),
+                (3.0, 4.0),
+                (8.0, 2.0)
+            ]
+        );
+        assert_eq!(v.selection(), vec![(0, 4), (0, 5)]);
     }
 
     #[test]
@@ -955,8 +996,12 @@ mod tests {
             vec2(-BAR, 0.0),
             &[none, none, alt],
         );
+        // The copy (bars 3-5) lies on the first bar of the region (bars 4-6), which gives
+        // way: it starts where the copy ends (`midi_overlap.rs`).
         let starts: Vec<f32> = p.tracks[0].regions.iter().map(|r| r.start_bar).collect();
-        assert_eq!(starts, vec![4.0, 3.0]);
+        assert_eq!(starts, vec![5.0, 3.0]);
+        assert_eq!(p.tracks[0].regions[0].len_bars, 1.0);
+        assert_eq!(p.tracks[0].regions[1].len_bars, 2.0);
     }
 
     #[test]
@@ -971,6 +1016,7 @@ mod tests {
         s.tracks.select_many(&[(0, 0), (0, 1)]);
         let grab = rect_of(&h, 0, 0).left_center() + vec2(20.0, 0.0);
         let alt = Modifiers::ALT;
+        let was = p.tracks[0].regions.clone();
         drag_with(&mut h, &mut p, &mut s, grab, vec2(BAR, 0.0), &[alt, alt]);
         let regions = &p.tracks[0].regions;
         let at: Vec<(&str, f32)> = regions
@@ -986,8 +1032,11 @@ mod tests {
                 ("Second", 6.0)
             ]
         );
-        same_content(&regions[2], &regions[0]);
-        same_content(&regions[3], &regions[1]);
+        same_content(&regions[2], &was[0]);
+        same_content(&regions[3], &was[1]);
+        // Each copy lies on the second bar of the region it was made from, which ends where
+        // the copy begins (`midi_overlap.rs`).
+        assert_eq!((regions[0].len_bars, regions[1].len_bars), (1.0, 1.0));
         assert_eq!(s.tracks.selection(), vec![(0, 2), (0, 3)]);
     }
 

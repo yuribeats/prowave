@@ -96,6 +96,8 @@ fn one_channel(st: &RackState, c: usize) -> RackState {
                 .collect(),
             ..st.pattern.clone()
         },
+        region_step: st.region_step,
+        region_shift: st.region_shift,
     }
 }
 

@@ -43,7 +43,26 @@ pub trait BlockProcessor: Send {
     /// Before each block: where the transport stood when the block began (VST3 plug-ins read
     /// it as their process context). No allocation.
     fn block_transport(&mut self, _t: &BlockTransport) {}
+    /// Whether it has a side-chain input a host can feed (an Audio Unit's second input bus).
+    fn has_sidechain(&self) -> bool {
+        false
+    }
+    /// [`BlockProcessor::process`] with the block of its side-chain input (`None`: nothing
+    /// feeds it, and the plug-in is left as it is without one). No allocation.
+    fn process_keyed(
+        &mut self,
+        input: (&[f32], &[f32]),
+        _key: Option<(&[f32], &[f32])>,
+        out: (&mut [f32], &mut [f32]),
+    ) {
+        self.process(input, out);
+    }
 }
+
+/// Side-chain inputs one strip's plug-ins can be fed at once (each from a track of its own).
+pub const SC_SLOTS: usize = 2;
+/// In a side-chain map, a feed that goes to no effect.
+pub const SC_NONE: u8 = u8::MAX;
 
 /// The transport at the start of a block, as a plug-in host passes it on (VST3:
 /// `ProcessContext`; Logic: the host's tempo and position).
@@ -102,6 +121,17 @@ impl BlockProcessor for crate::au::AuInstance {
     fn block_transport(&mut self, t: &BlockTransport) {
         crate::au::AuInstance::set_transport(self, t);
     }
+    fn has_sidechain(&self) -> bool {
+        crate::au::AuInstance::has_sidechain(self)
+    }
+    fn process_keyed(
+        &mut self,
+        input: (&[f32], &[f32]),
+        key: Option<(&[f32], &[f32])>,
+        out: (&mut [f32], &mut [f32]),
+    ) {
+        crate::au::AuInstance::process_keyed(self, input, key, out);
+    }
 }
 
 /// In [`crate::Command::SetPluginParam`], the `effect` that means the track's instrument (a
@@ -136,12 +166,27 @@ pub(crate) struct Event {
     data2: u8,
 }
 
-/// One frame into a lane: what reaches the effects, and the transport's beat (NaN: stopped).
-#[derive(Clone, Copy, Default)]
+/// One frame into a lane: what reaches the effects, the transport's beat (NaN: stopped), and
+/// the side-chain feeds with the effect each goes to ([`SC_NONE`]: none).
+#[derive(Clone, Copy)]
 pub(crate) struct InFrame {
     l: f32,
     r: f32,
     beat: f64,
+    sc: [(f32, f32); SC_SLOTS],
+    sc_fx: [u8; SC_SLOTS],
+}
+
+impl Default for InFrame {
+    fn default() -> Self {
+        Self {
+            l: 0.0,
+            r: 0.0,
+            beat: 0.0,
+            sc: [(0.0, 0.0); SC_SLOTS],
+            sc_fx: [SC_NONE; SC_SLOTS],
+        }
+    }
 }
 
 /// One frame out of a lane: the instrument's sound and the effects' output.
@@ -191,6 +236,9 @@ pub(crate) struct LaneWork {
     fx_in: [Vec<f32>; 2],
     fx_out: [Vec<f32>; 2],
     tmp: [Vec<f32>; 2],
+    /// The side-chain feeds of the block, and the effect each goes to ([`SC_NONE`]: none).
+    sc_in: [[Vec<f32>; 2]; SC_SLOTS],
+    sc_fx: [u8; SC_SLOTS],
     /// Frames of the last finished block (what `inst` and `fx_out` hold).
     ready: usize,
     follows: bool,
@@ -298,6 +346,7 @@ impl LaneWork {
             ol[..n].copy_from_slice(&il[..n]);
             or[..n].copy_from_slice(&ir[..n]);
             let off = self.fx_off;
+            let (sc_in, sc_fx) = (&self.sc_in, self.sc_fx);
             for (j, fx) in self.effects.iter_mut().enumerate() {
                 if j < 64 && off & (1 << j) != 0 {
                     continue;
@@ -306,11 +355,19 @@ impl LaneWork {
                 fx.block_transport(bt);
                 let slot = (j + 1) as u8;
                 let [tl, tr] = &mut self.tmp;
+                // The side-chain feed of this effect, if one goes to it.
+                let key = (0..SC_SLOTS)
+                    .find(|&k| sc_fx[k] as usize == j)
+                    .map(|k| (&sc_in[k][0], &sc_in[k][1]));
                 if fx.takes_param_offsets() || !params.iter().any(|e| e.slot == slot) {
                     for e in params.iter().filter(|e| e.slot == slot) {
                         fx.set_parameter_at(e.index, e.value, e.offset.min(last));
                     }
-                    fx.process((&ol[..n], &or[..n]), (&mut tl[..n], &mut tr[..n]));
+                    fx.process_keyed(
+                        (&ol[..n], &or[..n]),
+                        key.map(|(l, r)| (&l[..n], &r[..n])),
+                        (&mut tl[..n], &mut tr[..n]),
+                    );
                 } else {
                     let mut a = 0usize;
                     let mut k = 0usize;
@@ -329,7 +386,11 @@ impl LaneWork {
                             .unwrap_or(n)
                             .min(n)
                             .max(a + 1);
-                        fx.process((&ol[a..b], &or[a..b]), (&mut tl[a..b], &mut tr[a..b]));
+                        fx.process_keyed(
+                            (&ol[a..b], &or[a..b]),
+                            key.map(|(l, r)| (&l[a..b], &r[a..b])),
+                            (&mut tl[a..b], &mut tr[a..b]),
+                        );
                         a = b;
                     }
                 }
@@ -407,6 +468,14 @@ impl LaneWork {
                 self.fx_in[0][i] = f.l;
                 self.fx_in[1][i] = f.r;
                 self.beats[i] = f.beat;
+                for (k, sc) in self.sc_in.iter_mut().enumerate() {
+                    sc[0][i] = f.sc[k].0;
+                    sc[1][i] = f.sc[k].1;
+                }
+                // The feeds go where the block's first frame sends them.
+                if i == 0 {
+                    self.sc_fx = f.sc_fx;
+                }
             }
             chunk.commit_all();
         }
@@ -625,6 +694,12 @@ pub struct PluginTrack {
     beats: Vec<f64>,
     /// Pre-rendered: what reaches the effects during this block, and what came back for it.
     hal_in: [Vec<f32>; 2],
+    /// The side-chain feeds of this block (pre-rendered: on their way to the lane), and the
+    /// effect each goes to ([`SC_NONE`]: none).
+    hal_sc: [[Vec<f32>; 2]; SC_SLOTS],
+    sc_fx: [u8; SC_SLOTS],
+    /// Which effects have a side-chain input, one bit per effect (asked once, UI thread).
+    sc_able: u64,
     out_inst: [Vec<f32>; 2],
     out_fx: [Vec<f32>; 2],
     /// Which frames of this block came back from the playback thread.
@@ -681,6 +756,11 @@ impl PluginTrack {
         let (has_inst, has_fx) = (instrument.is_some(), !effects.is_empty());
         let n_effects = effects.len();
         let fx_latency = effects.iter().map(|e| e.latency_seconds()).collect();
+        let sc_able = effects
+            .iter()
+            .enumerate()
+            .filter(|(j, e)| *j < 64 && e.has_sidechain())
+            .fold(0u64, |m, (j, _)| m | (1 << j));
         let work = LaneWork {
             id,
             track: 0,
@@ -690,6 +770,8 @@ impl PluginTrack {
             fx_in: buf(),
             fx_out: buf(),
             tmp: buf(),
+            sc_in: std::array::from_fn(|_| buf()),
+            sc_fx: [SC_NONE; SC_SLOTS],
             ready: 0,
             follows,
             slot_ns: vec![0; slots],
@@ -721,6 +803,9 @@ impl PluginTrack {
             content_delay: 0,
             beats: vec![f64::NAN; frames],
             hal_in: buf(),
+            hal_sc: std::array::from_fn(|_| buf()),
+            sc_fx: [SC_NONE; SC_SLOTS],
+            sc_able,
             out_inst: buf(),
             out_fx: buf(),
             real: vec![false; frames],
@@ -1123,6 +1208,27 @@ impl PluginTrack {
         }
     }
 
+    /// Which effects have a side-chain input a host can feed, one bit per effect.
+    pub fn sidechain_inputs(&self) -> u64 {
+        self.sc_able
+    }
+
+    /// Which effect each side-chain feed goes to from the next block on ([`SC_NONE`]: none).
+    pub(crate) fn set_sidechain_map(&mut self, map: [u8; SC_SLOTS]) {
+        self.sc_fx = map;
+    }
+
+    /// Frame `i` of side-chain feed `k` of this block. Call before
+    /// [`PluginTrack::through_effects`] for the frame; a feed not given is silent.
+    #[inline]
+    pub(crate) fn key_in(&mut self, i: usize, k: usize, l: f32, r: f32) {
+        if k >= SC_SLOTS || i >= self.hal_sc[k][0].len() {
+            return;
+        }
+        self.hal_sc[k][0][i] = l;
+        self.hal_sc[k][1][i] = r;
+    }
+
     /// Frame `i` of the block the effects just processed (after [`PluginTrack::end_block_with`]):
     /// the master bus feeds a whole block in, has it processed, and plays it at once. Only
     /// for plug-ins that run in the I/O callback (silence otherwise).
@@ -1178,6 +1284,17 @@ impl PluginTrack {
                 if let Some(w) = self.work.as_mut() {
                     let bt = self.block_transport;
                     let m = n.min(self.beats.len());
+                    w.sc_fx = self.sc_fx;
+                    for k in 0..SC_SLOTS {
+                        if self.sc_fx[k] == SC_NONE {
+                            continue;
+                        }
+                        let m = n.min(w.sc_in[k][0].len());
+                        for c in 0..2 {
+                            w.sc_in[k][c][..m].copy_from_slice(&self.hal_sc[k][c][..m]);
+                            self.hal_sc[k][c][..m].fill(0.0);
+                        }
+                    }
                     w.run_block(
                         n,
                         &self.events,
@@ -1223,11 +1340,20 @@ impl PluginTrack {
                     if let Ok(mut chunk) = self.in_tx.write_chunk_uninit(n) {
                         let (a, b) = chunk.as_mut_slices();
                         let follows = self.follows;
+                        let sc_fx = self.sc_fx;
                         for (i, slot) in a.iter_mut().chain(b.iter_mut()).enumerate() {
+                            let mut sc = [(0.0, 0.0); SC_SLOTS];
+                            for (k, s) in sc.iter_mut().enumerate() {
+                                if sc_fx[k] != SC_NONE {
+                                    *s = (self.hal_sc[k][0][i], self.hal_sc[k][1][i]);
+                                }
+                            }
                             slot.write(InFrame {
                                 l: self.hal_in[0][i],
                                 r: self.hal_in[1][i],
                                 beat: if follows { self.beats[i] } else { f64::NAN },
+                                sc,
+                                sc_fx,
                             });
                         }
                         // SAFETY: every slot of the chunk was written just above.
@@ -1249,6 +1375,10 @@ impl PluginTrack {
                 self.params.clear();
                 self.hal_in[0][..n].fill(0.0);
                 self.hal_in[1][..n].fill(0.0);
+                for sc in self.hal_sc.iter_mut() {
+                    sc[0][..n].fill(0.0);
+                    sc[1][..n].fill(0.0);
+                }
                 // Faded out: ask for them back.
                 if !self.want_away && self.gain == 0.0 {
                     if let Some(port) = ports.get_mut(self.worker) {
@@ -1397,6 +1527,82 @@ pub(crate) mod tests {
         }
         fn latency_seconds(&self) -> f64 {
             0.0
+        }
+    }
+
+    /// An effect with a side-chain input: it plays what the input hears and nothing of its
+    /// own input, and is silent while nothing feeds it.
+    pub(crate) struct KeyTap;
+
+    impl BlockProcessor for KeyTap {
+        fn midi(&mut self, _status: u8, _d1: u8, _d2: u8, _offset: u32) {}
+        fn process(&mut self, _input: (&[f32], &[f32]), out: (&mut [f32], &mut [f32])) {
+            out.0.fill(0.0);
+            out.1.fill(0.0);
+        }
+        fn latency_seconds(&self) -> f64 {
+            0.0
+        }
+        fn has_sidechain(&self) -> bool {
+            true
+        }
+        fn process_keyed(
+            &mut self,
+            input: (&[f32], &[f32]),
+            key: Option<(&[f32], &[f32])>,
+            out: (&mut [f32], &mut [f32]),
+        ) {
+            match key {
+                Some((l, r)) => {
+                    out.0.copy_from_slice(l);
+                    out.1.copy_from_slice(r);
+                }
+                None => self.process(input, out),
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_chain_feed_reaches_the_effect_it_is_mapped_to_frame_for_frame() {
+        let effects: Vec<Box<dyn BlockProcessor>> =
+            vec![Box::new(Fake::halver()), Box::new(KeyTap)];
+        let mut t = PluginTrack::new(None, effects, 64);
+        assert_eq!(
+            t.sidechain_inputs(),
+            0b10,
+            "only the second effect has the input"
+        );
+        // Not mapped: the feed goes nowhere, and the effect is silent.
+        t.begin_block(64, false, 0);
+        for i in 0..64 {
+            t.key_in(i, 0, 1.0, 1.0);
+            t.through_effects(i, 0.25, 0.25);
+        }
+        t.end_block(64);
+        t.begin_block(64, false, 0);
+        assert_eq!(t.through_effects(0, 0.0, 0.0), (0.0, 0.0));
+        t.end_block(64);
+        // Mapped to the second effect: its frames come back a block later, each at its place.
+        t.set_sidechain_map([1, SC_NONE]);
+        t.begin_block(64, false, 0);
+        for i in 0..64 {
+            t.key_in(i, 0, i as f32, -(i as f32));
+            t.through_effects(i, 0.25, 0.25);
+        }
+        assert_no_alloc::assert_no_alloc(|| t.end_block(64));
+        t.begin_block(64, false, 0);
+        for i in 0..64 {
+            assert_eq!(
+                t.through_effects(i, 0.0, 0.0),
+                (i as f32, -(i as f32)),
+                "frame {i}"
+            );
+        }
+        t.end_block(64);
+        // A block with no feed given is silent: nothing is left over from the last one.
+        t.begin_block(64, false, 0);
+        for i in 0..64 {
+            assert_eq!(t.through_effects(i, 0.0, 0.0), (0.0, 0.0), "frame {i}");
         }
     }
 

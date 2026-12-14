@@ -10,6 +10,7 @@
 //! thread. The engine hears of the change the way it hears of a click: the frame that follows
 //! compares the project with what the engine has (`engine_sync.rs`). Each call that changes
 //! the project ends with one Undo step.
+use crate::debug_log::Area;
 use crate::App;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ mod ids;
 mod m_core;
 mod m_kits;
 mod m_midi_fx;
+mod m_midi_routing;
 mod m_rack;
 mod m_rack_follow;
 mod m_regions;
@@ -304,6 +306,25 @@ fn handle(app: &mut App, ctx: &egui::Context, core: &mut Core, incoming: Incomin
         &request.method,
         &request.params,
     );
+    // The debug log has the method's name and how it went: never its parameters or result.
+    match &result {
+        Ok(Reply::Now(_)) => {
+            crate::debug_log::info(Area::Control, format!("{} ok", request.method));
+        }
+        Ok(Reply::Later) => crate::debug_log::info(
+            Area::Control,
+            format!("{} taken, answered later", request.method),
+        ),
+        Err(e) => crate::debug_log::warn(
+            Area::Control,
+            format!(
+                "{} failed ({}): {}",
+                one_line(&request.method, 80),
+                e.code.name(),
+                one_line(&e.message, 300)
+            ),
+        ),
+    }
     core.times.add(at.elapsed().as_secs_f32() * 1000.0);
     let Some(id) = request.id else {
         return;
@@ -313,6 +334,15 @@ fn handle(app: &mut App, ctx: &egui::Context, core: &mut Core, incoming: Incomin
         Ok(Reply::Later) => {}
         Err(e) => core.shared.respond(conn, &id, &Err(e)),
     }
+}
+
+/// Text for one log line: a method name as a client sent it (it may be anything), or an
+/// error's message, without line breaks and cut at `most` characters.
+fn one_line(text: &str, most: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(most)
+        .collect()
 }
 
 /// Runs one method: checks its parameters, refuses a change while a question is open, and
@@ -367,10 +397,14 @@ pub(crate) fn commit(app: &mut App) {
     // A recording, or a file being fitted to the grid, is one edit: its step is made when
     // it ends (see `App::track_history`).
     let busy = app.ui.rec.active() || app.ui.audio_rec.active() || app.ui.fit.busy();
+    if app.ui.rec.active() {
+        app.history.recording_seen();
+    }
     if !busy {
         app.history
             .record_followed(&mut app.project, &mut app.ui.flex);
         app.frames_since_record = 0;
+        app.follow_settled();
     }
     app.ui.can_undo = app.history.can_undo();
     app.ui.can_redo = app.history.can_redo();

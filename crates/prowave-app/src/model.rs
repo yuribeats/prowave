@@ -193,6 +193,9 @@ pub struct RegionParams {
     /// Groove Q (MIDI) or Groove Flex (audio) of this region, 0-100 % (see `rack_follow.rs`),
     /// or `None` to take its track's.
     pub groove_q: Option<u8>,
+    /// A rack pattern's identifier and how many beats into it this region begins.
+    /// Copies and moves keep it. A cut or trim advances it along with the notes.
+    pub rack_source: Option<(u64, f64)>,
 }
 
 /// Project Settings > Metronome: the click's level range in dB, and where it starts (the
@@ -406,6 +409,9 @@ pub struct Track {
     pub hidden: bool,
     /// The `Vca` track (its index in the project) that moves this track's level, if any.
     pub vca: Option<usize>,
+    /// What plug-ins on other tracks name this track by when it feeds their side chain (see
+    /// `crate::sidechain`): given when it first feeds one, kept in the project; 0: none yet.
+    pub key_id: u64,
     /// External MIDI tracks: the MIDI output port (by name) and the channel, 1-16.
     pub midi_port: Option<String>,
     pub midi_channel: u8,
@@ -413,6 +419,10 @@ pub struct Track {
     /// leaves the device as it is.
     pub midi_program: Option<u8>,
     pub midi_bank: Option<u16>,
+    /// The MIDI input the track listens to (a device and a channel; All unless set), and for
+    /// External MIDI tracks the destinations after `midi_port` and `midi_channel` (see
+    /// `midi_routing.rs`).
+    pub midi_io: crate::midi_routing::TrackMidi,
     /// MIDI FX: effects that change the notes the track plays (see `midi_fx.rs`).
     pub midi_fx: Vec<crate::midi_fx::FxSlot>,
     /// A SoundFont (`.sf2`) instrument the track plays instead of its synth patch.
@@ -478,6 +488,7 @@ impl Track {
             folded: false,
             hidden: false,
             vca: None,
+            key_id: 0,
             midi_port: None,
             soundfont: None,
             au_instrument: None,
@@ -487,6 +498,7 @@ impl Track {
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
+            midi_io: crate::midi_routing::TrackMidi::default(),
             midi_fx: Vec::new(),
         }
     }
@@ -648,6 +660,9 @@ pub struct Project {
     /// The heights the panes under the Tracks area were dragged to, by pane
     /// (`bottom_pane::key`); saved with the project, not counted as a change.
     pub pane_heights: std::collections::BTreeMap<String, f32>,
+    /// The file of the project's last bounce, which the next bounce's file panel opens on
+    /// (`bounce_target.rs`); saved with the project, not counted as a change.
+    pub last_bounce: Option<crate::bounce_target::Target>,
     /// The region (track, region) the Solo tool is held on: the only one heard meanwhile
     /// (`region_solo.rs`). Not saved.
     pub region_solo: Option<(usize, usize)>,
@@ -767,6 +782,7 @@ impl Project {
             folded: false,
             hidden: false,
             vca: None,
+            key_id: 0,
             midi_port: None,
             soundfont: None,
             au_instrument: None,
@@ -775,6 +791,7 @@ impl Project {
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
+            midi_io: crate::midi_routing::TrackMidi::default(),
             midi_fx: Vec::new(),
         }];
         p.position_beats = 0.0;
@@ -827,6 +844,7 @@ impl Project {
             folded: false,
             hidden: false,
             vca: None,
+            key_id: 0,
             midi_port: None,
             soundfont: None,
             au_instrument: None,
@@ -835,6 +853,7 @@ impl Project {
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
+            midi_io: crate::midi_routing::TrackMidi::default(),
             midi_fx: Vec::new(),
         };
         let tracks = vec![
@@ -924,6 +943,7 @@ impl Project {
             show_master_track: false,
             header_hidden: Vec::new(),
             pane_heights: std::collections::BTreeMap::new(),
+            last_bounce: None,
             region_solo: None,
             tempo_ramp: false,
             groove_onsets: Default::default(),
@@ -1305,6 +1325,9 @@ impl Project {
         let mut right = r.clone();
         left.len_bars = cut_bar - r.start_bar;
         right.start_bar = cut_bar;
+        if let Some((_, beat)) = &mut right.params.rack_source {
+            *beat += f64::from(rel);
+        }
         right.len_bars = r.start_bar + r.len_bars - cut_bar;
         left.notes = r
             .notes
@@ -1387,6 +1410,9 @@ impl Project {
         let mut out = r.clone();
         out.len_bars = (r.start_bar + r.len_bars - new_bar).max(1.0 / 64.0);
         out.start_bar = new_bar;
+        if let Some((_, beat)) = &mut out.params.rack_source {
+            *beat += f64::from(rel);
+        }
         out.notes = r
             .notes
             .iter()
@@ -2092,7 +2118,8 @@ impl Project {
     }
 
     /// Track > Delete Track: removes track `i` with its regions. Deleting a folder keeps the
-    /// tracks inside it (as Release Track Stack does). The last track cannot be deleted, so
+    /// tracks inside it (as Release Track Stack does). Deleting an Aux strip sends what played
+    /// into it to Stereo Out and takes the sends to it away. The last track cannot be deleted, so
     /// there is always a selected track; returns false then and when `i` does not exist.
     pub fn delete_track(&mut self, i: usize) -> bool {
         if i >= self.tracks.len() || self.tracks.len() == 1 {
@@ -2101,8 +2128,12 @@ impl Project {
         if self.tracks[i].kind == TrackKind::Folder {
             return self.release_track_stack(i);
         }
+        let buses = self.bus_strips();
         self.tracks.remove(i);
         self.vca_removed(i);
+        // The other Aux strips keep their tracks; what played into this one goes to Stereo
+        // Out (`bus_order.rs`).
+        self.buses_follow_remove(&buses, i);
         if self.selected_track > i {
             self.selected_track -= 1;
         }

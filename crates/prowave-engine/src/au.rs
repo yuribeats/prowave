@@ -272,7 +272,17 @@ pub struct AuInstance {
     sample_rate: f64,
     /// Whether the unit took the host callbacks.
     host_callbacks: bool,
+    /// The side-chain input (the unit's second input bus): its channels (0: the unit has
+    /// none), the block it reads, and whether the bus is connected now. It is connected only
+    /// while something feeds it, so a unit that listens to a connected side chain by itself
+    /// is left alone without one.
+    sc_channels: u32,
+    sc_feed: Box<Feed>,
+    sc_on: bool,
 }
+
+/// `kAudioUnitProperty_ElementCount`.
+const ELEMENT_COUNT: u32 = 11;
 
 // SAFETY: an Audio Unit may be used from another thread than the one that made it, as long
 // as one thread at a time does; the engine hands it over through a queue.
@@ -353,6 +363,55 @@ unsafe extern "C-unwind" fn input_proc(
     0
 }
 
+/// Sets up the side-chain input of an effect that has one (a second input bus): the engine's
+/// format with the bus's own channel count when that is one, else two. Returns the channels
+/// it took, 0 when the unit has no such bus or refuses the format. Before the unit starts.
+unsafe fn sidechain_format(unit: AudioUnit, sample_rate: f64) -> u32 {
+    let mut count = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    if AudioUnitGetProperty(
+        unit,
+        ELEMENT_COUNT,
+        kAudioUnitScope_Input,
+        0,
+        NonNull::from(&mut count).cast(),
+        NonNull::from(&mut size),
+    ) != 0
+        || count < 2
+    {
+        return 0;
+    }
+    let mut now: AudioStreamBasicDescription = std::mem::zeroed();
+    let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+    let got = AudioUnitGetProperty(
+        unit,
+        kAudioUnitProperty_StreamFormat,
+        kAudioUnitScope_Input,
+        1,
+        NonNull::from(&mut now).cast(),
+        NonNull::from(&mut size),
+    ) == 0;
+    let first = if got && now.mChannelsPerFrame == 1 {
+        1
+    } else {
+        2
+    };
+    for channels in [first, 3 - first] {
+        let fmt = format_of(sample_rate, channels);
+        if set_prop(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1,
+            &fmt,
+        ) == 0
+        {
+            return channels;
+        }
+    }
+    0
+}
+
 /// Plug-in windows float above the main window, as in Logic: clicking the transport or the
 /// tracks does not cover them. They hide while another app is in front.
 pub fn float_above_main(window: &objc2_app_kit::NSWindow) {
@@ -367,6 +426,22 @@ pub const UHE_SYSTEM_PRESETS: &str = "/Library/Audio/Presets/u-he";
 impl AuInstance {
     /// Opens `info` at `sample_rate` for blocks of up to `max_frames`. Can take seconds.
     pub fn new(info: &AuInfo, sample_rate: u32, max_frames: usize) -> Result<Self, String> {
+        let mut keyed = false;
+        match Self::open(info, sample_rate, max_frames, Some(&mut keyed)) {
+            // It did not start with its side-chain input set up: once more without it.
+            Err(_) if keyed => Self::open(info, sample_rate, max_frames, None),
+            other => other,
+        }
+    }
+
+    /// [`AuInstance::new`]; with `keyed` the unit's side-chain input is set up when it has
+    /// one, and `keyed` says whether it was.
+    fn open(
+        info: &AuInfo,
+        sample_rate: u32,
+        max_frames: usize,
+        keyed: Option<&mut bool>,
+    ) -> Result<Self, String> {
         let mut want = AudioComponentDescription {
             componentType: info.desc[0],
             componentSubType: info.desc[1],
@@ -422,6 +497,13 @@ impl AuInstance {
                 rendered: 0,
                 sample_rate: f64::from(sample_rate),
                 host_callbacks: false,
+                sc_channels: 0,
+                sc_feed: Box::new(Feed {
+                    l: vec![0.0; max_frames],
+                    r: vec![0.0; max_frames],
+                    frames: 0,
+                }),
+                sc_on: false,
             };
             // Tempo, position and transport for tempo-synced arpeggiators, LFOs and delays.
             // A unit that does not ask for them refuses the property; that is fine.
@@ -491,6 +573,10 @@ impl AuInstance {
                 );
                 if s != 0 {
                     return Err(format!("{} took no input callback ({s})", info.label()));
+                }
+                if let Some(keyed) = keyed {
+                    au.sc_channels = sidechain_format(unit, f64::from(sample_rate));
+                    *keyed = au.sc_channels > 0;
                 }
             }
             let s = AudioUnitInitialize(unit);
@@ -600,9 +686,59 @@ impl AuInstance {
         self.rendered = 0;
     }
 
+    /// Whether the unit has a side-chain input (a second input bus that took the format).
+    pub fn has_sidechain(&self) -> bool {
+        self.sc_channels > 0
+    }
+
+    /// Connects the side-chain input to this instance's feed, or disconnects it. The unit
+    /// only stores the callback (no allocation in Apple's base classes, which every unit seen
+    /// here is built on); it is done on the thread that renders, between two renders.
+    fn connect_sidechain(&mut self, on: bool) {
+        let cb = AURenderCallbackStruct {
+            inputProc: if on { Some(input_proc) } else { None },
+            inputProcRefCon: if on {
+                (&mut *self.sc_feed as *mut Feed).cast()
+            } else {
+                std::ptr::null_mut()
+            },
+        };
+        // SAFETY: a property set on a unit this instance owns; the feed is boxed, so its
+        // address holds for as long as the unit can call back.
+        let s = crate::rt_alloc::plugin_call(|| unsafe {
+            set_prop(
+                self.unit,
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input,
+                1,
+                &cb,
+            )
+        });
+        // A unit that refuses is not asked again every block.
+        if s != 0 && on {
+            self.sc_channels = 0;
+        }
+        self.sc_on = on && s == 0;
+    }
+
     /// Renders one block: `input` (an effect's; ignored by instruments) into `out`. Blocks
     /// longer than the unit was opened for are done in pieces. Audio thread, no allocation.
     pub fn process(&mut self, input: (&[f32], &[f32]), out: (&mut [f32], &mut [f32])) {
+        self.process_keyed(input, None, out);
+    }
+
+    /// [`AuInstance::process`] with the block of the side-chain input (`None`: nothing feeds
+    /// it; the input is disconnected then).
+    pub fn process_keyed(
+        &mut self,
+        input: (&[f32], &[f32]),
+        key: Option<(&[f32], &[f32])>,
+        out: (&mut [f32], &mut [f32]),
+    ) {
+        if self.sc_channels > 0 && key.is_some() != self.sc_on {
+            self.connect_sidechain(key.is_some());
+        }
+        let key = if self.sc_on { key } else { None };
         let frames = out.0.len().min(out.1.len());
         let mut done = 0;
         while done < frames {
@@ -621,6 +757,17 @@ impl AuInstance {
                     self.feed.r[i] = ir.get(done + i).copied().unwrap_or(0.0);
                 }
                 self.feed.frames = n;
+            }
+            if let Some((kl, kr)) = key {
+                let mono = self.sc_channels == 1;
+                for i in 0..n {
+                    let l = kl.get(done + i).copied().unwrap_or(0.0);
+                    let r = kr.get(done + i).copied().unwrap_or(0.0);
+                    // A one-channel input hears both sides.
+                    self.sc_feed.l[i] = if mono { 0.5 * (l + r) } else { l };
+                    self.sc_feed.r[i] = r;
+                }
+                self.sc_feed.frames = n;
             }
             let ok = self.render(n);
             self.rendered += n as i64;
@@ -880,6 +1027,92 @@ mod tests {
         eprintln!("Apple units that asked for the host's tempo: {asked:?}");
     }
 
+    /// The side-chain input of real compressors: with its own external side-chain switch on,
+    /// a quiet tone comes out lower while a loud tone feeds the side chain than while silence
+    /// does, and with nothing fed the input is not connected.
+    #[test]
+    #[ignore = "needs Audio Damage RoughRider 3 (and tests FabFilter Pro-C 2 when it is installed)"]
+    fn the_side_chain_input_of_an_installed_compressor_hears_its_feed() {
+        let all = list();
+        let rider = all
+            .iter()
+            .find(|i| i.name.contains("RoughRider"))
+            .expect("RoughRider 3 is installed");
+        let mut units = vec![rider];
+        units.extend(all.iter().find(|i| i.name.contains("Pro-C 2")));
+        for info in units {
+            let mut fx = AuInstance::new(info, 48_000, 512).expect("opens");
+            assert!(
+                fx.has_sidechain(),
+                "{} has a side-chain input",
+                info.label()
+            );
+            let params = fx.handle().parameters();
+            for p in &params {
+                println!(
+                    "{}: {} {} [{}..{}] default {}",
+                    info.label(),
+                    p.id,
+                    p.name,
+                    p.min,
+                    p.max,
+                    p.default
+                );
+            }
+            // Its own switch to the external side chain, when it names one.
+            for p in params.iter().filter(|p| {
+                let n = p.name.to_lowercase();
+                n == "sc active"
+                    || n == "side chain input"
+                    || n == "side chain expert mode"
+                    || n.contains("external side")
+            }) {
+                println!("  switch on: {}", p.name);
+                fx.set_parameter(p.id, p.max, 0);
+            }
+            let tone = |amp: f32, n: usize, at: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| {
+                        amp * ((at + i) as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin()
+                    })
+                    .collect()
+            };
+            let level = |key: Option<f32>, fx: &mut AuInstance| -> f32 {
+                let (mut l, mut r) = (vec![0f32; 512], vec![0f32; 512]);
+                let mut sum = 0f64;
+                for b in 0..60 {
+                    let x = tone(0.05, 512, b * 512);
+                    let k = key.map(|a| tone(a, 512, b * 512));
+                    fx.process_keyed(
+                        (&x, &x),
+                        k.as_ref().map(|k| (&k[..], &k[..])),
+                        (&mut l, &mut r),
+                    );
+                    if b >= 40 {
+                        sum += l.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+                    }
+                }
+                (sum / (20.0 * 512.0)).sqrt() as f32
+            };
+            let alone = level(None, &mut fx);
+            assert!(!fx.sc_on, "nothing fed: the input is not connected");
+            let quiet = level(Some(0.0), &mut fx);
+            assert!(fx.sc_on, "{} took the side-chain connection", info.label());
+            let loud = level(Some(0.9), &mut fx);
+            let off = level(None, &mut fx);
+            println!(
+                "{}: alone {alone} quiet-key {quiet} loud-key {loud} alone again {off}",
+                info.label()
+            );
+            assert_eq!(fx.errors(), 0, "{} rendered every block", info.label());
+            assert!(
+                loud < quiet * 0.8,
+                "{}: a loud side chain turns the tone down: {loud} against {quiet}",
+                info.label()
+            );
+        }
+    }
+
     #[test]
     fn audio_unit_parameters_are_listed_set_and_read_back() {
         let delay = find("aufx:dely:appl").expect("AUDelay is on every Mac");
@@ -914,7 +1147,8 @@ mod tests {
 }
 
 /// The UI thread's way to an [`AuInstance`] the audio thread owns: its window and its
-/// settings. Using it after the instance is dropped is undefined: close the window first.
+/// settings. Using it after the instance is dropped is undefined: drop its [`AuWindow`] first
+/// (that takes the plug-in's view out of the window), on the main thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuHandle(AudioUnit);
 
@@ -1180,7 +1414,8 @@ impl AuHandle {
     }
 }
 
-/// A plug-in's open window. Dropping it closes it. Its green button fills the screen, and
+/// A plug-in's open window. Dropping it closes it; drop it before its Audio Unit is disposed
+/// (see its `Drop`). Its green button fills the screen, and
 /// its corner drags: the plug-in's view is scaled to the window, keeping its proportions. See
 /// `plugin_window_layout`.
 pub struct AuWindow {
@@ -1193,6 +1428,11 @@ impl AuWindow {
     /// Whether the user has not closed it.
     pub fn is_open(&self) -> bool {
         self.window.isVisible()
+    }
+
+    /// Whether this plug-in window currently has keyboard/key focus.
+    pub fn is_focused(&self) -> bool {
+        self.window.isKeyWindow()
     }
 
     /// Sizes the window to the plug-in's view, which may have grown or shrunk (its own size
@@ -1245,8 +1485,17 @@ impl AuWindow {
 }
 
 impl Drop for AuWindow {
+    /// Takes the plug-in's view out of the window, then closes the window. The order matters:
+    /// AppKit frees a closed window later (when the event loop's autorelease pool is emptied),
+    /// and a view still in it is told then that it left its window. By then the Audio Unit
+    /// may be disposed, and a view that reaches for its plug-in at that moment (Sugar Bytes
+    /// Effectrix does) reads freed memory. Taken out here, the view hears it while its
+    /// plug-in still runs, and the window that is freed later is empty.
     fn drop(&mut self) {
-        self.window.close();
+        objc2::rc::autoreleasepool(|_| {
+            self.view.removeFromSuperview();
+            self.window.close();
+        });
     }
 }
 

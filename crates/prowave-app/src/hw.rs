@@ -482,6 +482,10 @@ pub fn key(
         }
     }
     if let Legend::Text(t) = legend {
+        resp.widget_info(|| match led_on {
+            Some(on) => egui::WidgetInfo::selected(egui::Role::Button, true, on, t),
+            None => egui::WidgetInfo::labeled(egui::Role::Button, true, t),
+        });
         let size = (face.height() * 0.5).clamp(9.0, 12.0);
         let shown = fit(g, &t.to_uppercase(), Face::Bold, size, body.width() - 6.0);
         text(
@@ -1102,6 +1106,10 @@ pub fn slot(
     centered: bool,
 ) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| match led_on {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::Button, true, on, label),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, true, label),
+    });
     paint_slot(g, rect, kind, label, led_on, centered, resp.hovered());
     resp
 }
@@ -1301,6 +1309,14 @@ pub fn faceplate(g: &Painter, rect: Rect, radius: f32, lit_top: bool) {
 /// A clickable dark value field ([`paint_field`]); a dropdown when `stepper`.
 pub fn field(ui: &Ui, g: &Painter, rect: Rect, id: Id, value: &str, stepper: bool) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        let role = if stepper {
+            egui::Role::ComboBox
+        } else {
+            egui::Role::Button
+        };
+        egui::WidgetInfo::labeled(role, true, value)
+    });
     paint_field(g, rect, value, stepper, resp.hovered());
     resp
 }
@@ -1331,6 +1347,7 @@ pub fn knob(
     if resp.double_clicked() {
         out = Some(default);
     }
+    out = accessible_slider(&resp, out.unwrap_or(value), -1.0..=1.0, 0.01, "").or(out);
     paint_knob(g, c, r, out.unwrap_or(value));
     (resp, out)
 }
@@ -1338,4 +1355,264 @@ pub fn knob(
 /// A header's volume slider drawn without input (pictures).
 pub fn slider_like(g: &Painter, rect: Rect) {
     paint_fader_h(g, rect, 0.7, vec2(9.0, 16.0));
+}
+
+/// Give a custom control the same numeric actions as a native slider.
+/// The caller applies the returned edit through its ordinary gesture path.
+pub(crate) fn accessible_slider(
+    response: &Response,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    label: &str,
+) -> Option<f32> {
+    use egui::accesskit::{Action, ActionData};
+    let id = response.id;
+    let enabled = response.enabled();
+    let (min, max) = (*range.start(), *range.end());
+    let edit = if enabled {
+        response.ctx.input(|input| {
+            if input.events.is_empty() {
+                return None;
+            }
+            let requested = input
+                .accesskit_action_requests(id, Action::SetValue)
+                .filter_map(|req| match req.data {
+                    Some(ActionData::NumericValue(x)) if x.is_finite() => Some(x as f32),
+                    _ => None,
+                })
+                .last();
+            let steps = input.num_accesskit_action_requests(id, Action::Increment) as f32
+                - input.num_accesskit_action_requests(id, Action::Decrement) as f32;
+            requested
+                .or_else(|| (steps != 0.0).then_some(value + steps * step))
+                .map(|v| v.clamp(min, max))
+                .filter(|v| *v != value)
+        })
+    } else {
+        None
+    };
+    let shown = edit.unwrap_or(value);
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(shown), label));
+    response.ctx.accesskit_node_builder(id, |node| {
+        node.set_min_numeric_value(f64::from(min));
+        node.set_max_numeric_value(f64::from(max));
+        node.set_numeric_value_step(f64::from(step));
+        if enabled {
+            node.add_action(Action::SetValue);
+            if shown < max {
+                node.add_action(Action::Increment);
+            }
+            if shown > min {
+                node.add_action(Action::Decrement);
+            }
+        }
+    });
+    edit
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_actions_operate_transport_and_master_level() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut p = crate::model::Project::demo();
+        let mut s = crate::UiState::new();
+        let frame = |project: &mut crate::model::Project, ui_state: &mut crate::UiState, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("accessible_transport")
+                    .exact_size(crate::transport::HEIGHT)
+                    .show(ui, |ui| {
+                        crate::transport::control_bar(ui, project, ui_state, None)
+                    });
+            });
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let nodes = frame(&mut p, &mut s, vec![]).nodes;
+        let find = |label| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap()
+        };
+        let (master, level) = find("Master Volume");
+        assert!(level.supports_action(Action::SetValue));
+        assert_eq!(level.min_numeric_value(), Some(0.0));
+        assert_eq!(level.max_numeric_value(), Some(2.0));
+        let (cycle, button) = find("Cycle");
+        assert!(button.supports_action(Action::Click));
+        let request = |target_node, action, value: Option<f64>| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node,
+                action,
+                data: value.map(ActionData::NumericValue),
+            })
+        };
+        let was = p.cycle;
+        frame(
+            &mut p,
+            &mut s,
+            vec![
+                request(*master, Action::SetValue, Some(0.5)),
+                request(*cycle, Action::Click, None),
+            ],
+        );
+        assert_eq!(p.master_vol, 0.5);
+        assert_ne!(p.cycle, was);
+        frame(
+            &mut p,
+            &mut s,
+            vec![request(*master, Action::Increment, None)],
+        );
+        assert!((p.master_vol - 0.51).abs() < 1e-6);
+        frame(
+            &mut p,
+            &mut s,
+            vec![request(*master, Action::Decrement, None)],
+        );
+        assert!((p.master_vol - 0.5).abs() < 1e-6);
+        frame(
+            &mut p,
+            &mut s,
+            vec![request(*master, Action::SetValue, Some(f64::NAN))],
+        );
+        assert!((p.master_vol - 0.5).abs() < 1e-6);
+        frame(
+            &mut p,
+            &mut s,
+            vec![request(*master, Action::SetValue, Some(5.0))],
+        );
+        assert_eq!(p.master_vol, 2.0);
+    }
+
+    #[test]
+    fn hardware_controls_emit_accesskit_nodes() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let g = ui.painter();
+            let _ = key(
+                ui,
+                g,
+                Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 24.0)),
+                Id::unique("a11y_key"),
+                Cap::Bone,
+                false,
+                Some(true),
+                Legend::Text("MUTE"),
+            );
+            let _ = slot(
+                ui,
+                g,
+                Rect::from_min_size(pos2(10.0, 40.0), vec2(80.0, 20.0)),
+                Id::unique("a11y_slot"),
+                SlotKind::Filled,
+                "EQ",
+                Some(false),
+                true,
+            );
+            let _ = field(
+                ui,
+                g,
+                Rect::from_min_size(pos2(10.0, 70.0), vec2(80.0, 22.0)),
+                Id::unique("a11y_field"),
+                "Audio Device",
+                true,
+            );
+            let _ = knob(
+                ui,
+                g,
+                pos2(30.0, 120.0),
+                12.0,
+                Id::unique("a11y_knob"),
+                0.25,
+                0.0,
+            );
+            let _ = crate::widgets::menu_title(ui, g, 10.0, 160.0, "Edit", Id::unique("a11y_menu"));
+            let _ = crate::widgets::slider_h(
+                ui,
+                g,
+                Rect::from_min_size(pos2(10.0, 180.0), vec2(80.0, 12.0)),
+                Id::unique("a11y_slider"),
+                0.75,
+                true,
+            );
+        });
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update emitted");
+        let has_label = |want: &str, role: egui::Role| {
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == role && n.label() == Some(want))
+        };
+        assert!(has_label("MUTE", egui::Role::Button));
+        assert!(has_label("EQ", egui::Role::Button));
+        assert!(has_label("Audio Device", egui::Role::ComboBox));
+        assert!(has_label("EDIT", egui::Role::Button));
+        assert!(
+            update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::Role::Slider)
+                .count()
+                >= 2,
+            "knob and horizontal slider must emit Slider nodes"
+        );
+    }
+
+    #[test]
+    fn transport_and_mixer_emit_labeled_accesskit_controls() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut p = crate::model::Project::demo();
+        let mut s = crate::UiState::new();
+        s.show_mixer = true;
+        let meters = crate::mixer::Meters::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::Panel::top("a11y_top")
+                .exact_size(crate::transport::HEIGHT)
+                .show(ui, |ui| {
+                    crate::transport::control_bar(ui, &mut p, &mut s, None);
+                });
+            egui::CentralPanel::default().show(ui, |ui| {
+                crate::mixer::show(ui, &mut p, &mut s, &meters);
+            });
+        });
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update emitted");
+        let has_label = |want: &str, role: egui::Role| {
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == role && n.label() == Some(want))
+        };
+        assert!(has_label("Play", egui::Role::Button));
+        assert!(has_label("Record", egui::Role::Button));
+        assert!(has_label("Cycle", egui::Role::Button));
+        assert!(has_label("Master Volume", egui::Role::Slider));
+        assert!(has_label("Volume dB", egui::Role::Slider));
+        assert!(has_label("Pan", egui::Role::Slider));
+    }
 }

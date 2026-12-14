@@ -4,6 +4,7 @@
 //! A project names each plug-in by its Audio Unit id and keeps its settings. The host opens
 //! the instances on the UI thread (some take a second), restores their settings and hands
 //! them to the engine; their windows and settings stay reachable through handles.
+use crate::debug_log::{self, Area};
 use crate::model::Project;
 
 /// One plug-in in a track's slot.
@@ -19,6 +20,9 @@ pub struct PluginSlot {
     pub bypass: bool,
     /// Tells this slot's instance apart while the program runs; not saved.
     pub uid: u64,
+    /// An effect's side-chain source (Logic: the Side Chain menu of the plug-in window): the
+    /// `Track::key_id` of the track whose sound feeds its side-chain input.
+    pub sidechain: Option<u64>,
 }
 
 /// Settings bytes as a project stores them (base64), and back.
@@ -90,6 +94,7 @@ pub fn quarantine(id: &str) {
     if !ids.iter().any(|q| q == id) {
         ids.push(id.to_string());
         save_quarantine(ids);
+        debug_log::warn(Area::Plugin, format!("quarantined {id}: it is kept off"));
     }
 }
 
@@ -99,6 +104,7 @@ pub fn release(id: &str) {
     if ids.iter().any(|q| q == id) {
         ids.retain(|q| q != id);
         save_quarantine(ids);
+        debug_log::info(Area::Plugin, format!("{id} is let out of quarantine"));
     }
 }
 
@@ -117,6 +123,10 @@ pub fn check_last_crash() -> Option<String> {
         ids.push(id.clone());
         save_quarantine(ids);
     }
+    debug_log::warn(
+        Area::Plugin,
+        format!("{id} was being opened when the last run ended: quarantined"),
+    );
     Some(id)
 }
 
@@ -140,6 +150,18 @@ fn opening(id: Option<&str>) {
     }
 }
 
+/// The debug log's line for an Audio Unit or VST3 that did not open.
+#[cfg(target_os = "macos")]
+fn log_open_failed(slot: &PluginSlot, error: &str) {
+    debug_log::warn(
+        Area::Plugin,
+        format!(
+            "open failed: {} ({}), slot {}: {error}",
+            slot.name, slot.id, slot.uid
+        ),
+    );
+}
+
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A fresh [`PluginSlot::uid`].
@@ -155,6 +177,7 @@ impl PluginSlot {
             state: None,
             bypass: false,
             uid: new_uid(),
+            sidechain: None,
         }
     }
 }
@@ -322,6 +345,24 @@ pub fn set_show_apple(on: bool) {
                 .and_then(|_| std::fs::write(f, if on { "0" } else { "1" }));
         }
     }
+}
+
+/// The debug log's line at launch: how many plug-ins the menus have, and how many are kept
+/// off or hidden.
+pub fn log_counts(list: &[AuChoice]) {
+    let vst3 = list.iter().filter(|c| !is_au_id(&c.id)).count();
+    let hidden = hidden();
+    debug_log::info(
+        Area::Plugin,
+        format!(
+            "plug-ins known at launch: {} Audio Units, {} VST3 (from the last scan), {} instruments; {} quarantined, {} hidden",
+            list.len() - vst3,
+            vst3,
+            list.iter().filter(|c| c.instrument).count(),
+            quarantined().len(),
+            list.iter().filter(|c| hidden.hides_choice(c)).count(),
+        ),
+    );
 }
 
 /// A maker or plug-in name reduced for matching: lower case, letters and digits, without
@@ -579,6 +620,12 @@ pub struct PluginHost {
     /// Stand-ins for running plug-ins, by slot uid.
     #[cfg(test)]
     fakes: std::collections::HashMap<u64, tests::FakePlugin>,
+    /// Stand-ins for the open windows of running plug-ins, by slot uid.
+    #[cfg(test)]
+    fake_windows: std::collections::HashMap<u64, tests::FakeWindow>,
+    /// Where the plug-ins being opened are going (a track, the Stereo Out), for the debug log.
+    #[cfg(target_os = "macos")]
+    opening_on: String,
     #[cfg(target_os = "macos")]
     handles: std::collections::HashMap<u64, prowave_engine::plugin_handle::PluginHandle>,
     #[cfg(target_os = "macos")]
@@ -596,6 +643,9 @@ pub struct PluginHost {
     latency: Vec<f64>,
     /// Whether each track's running plug-ins have an instrument and any effects.
     shape: Vec<(bool, bool)>,
+    /// Per engine track: how often its plug-ins were sent, which of its effects have a
+    /// side-chain input and each effect's delay in seconds (see [`PluginHost::keyed`]).
+    keyed: Vec<(u64, u64, Vec<f64>)>,
     /// The Stereo Out's: the key last sent, the delay of each running effect in seconds, and
     /// the Low Latency Mode mask last sent (`None`: not since the plug-ins were made).
     master_sent: Vec<u64>,
@@ -765,6 +815,39 @@ impl PluginHost {
         self.shape.get(i).copied().unwrap_or_default()
     }
 
+    /// Whether plug-in slot `slot` of strip `ti` (`k + 1`: its Audio FX `k`) is a running
+    /// effect of a track with a side-chain input the engine can feed.
+    pub fn takes_sidechain(&self, p: &Project, ti: usize, slot: u8) -> bool {
+        let (Some(t), Some(k)) = (p.tracks.get(ti), usize::from(slot).checked_sub(1)) else {
+            return false;
+        };
+        let Some(keyed) = self.keyed.get(ti) else {
+            return false;
+        };
+        let running = t.au_effects.iter().filter(|s| !s.bypass).count();
+        if running != keyed.2.len() || t.au_effects.get(k).is_none_or(|s| s.bypass) {
+            return false;
+        }
+        let j = t.au_effects[..k].iter().filter(|s| !s.bypass).count();
+        j < 64 && keyed.1 & (1 << j) != 0
+    }
+
+    /// What the side-chain feeds of track `i` are planned from (see `crate::sidechain`): how
+    /// often its plug-ins were replaced, which of its running effects have a side-chain input
+    /// (one bit per effect, in the order they run) and each effect's delay in samples.
+    pub fn keyed(&self, i: usize, sample_rate: f64) -> crate::sidechain::Keyed {
+        let k = self.keyed.get(i);
+        crate::sidechain::Keyed {
+            made: k.map_or(0, |k| k.0),
+            inputs: k.map_or(0, |k| k.1),
+            fx_delay: k.map_or_else(Vec::new, |k| {
+                k.2.iter()
+                    .map(|s| (s * sample_rate).round().max(0.0) as usize)
+                    .collect()
+            }),
+        }
+    }
+
     /// Track `i`'s plug-in delay in seconds (without the engine's block of buffering).
     pub fn latency_seconds(&self, i: usize) -> f64 {
         self.latency.get(i).copied().unwrap_or(0.0)
@@ -809,6 +892,14 @@ impl PluginHost {
             let _ = uid;
             None
         }
+    }
+
+    /// The settings of the running plug-in in slot `uid` as they are this moment (what its
+    /// window shows, not what the project last read), for a plug-in dragged to another slot.
+    /// `None` when it is not running (bypassed, or one of Pro Wave's own, whose settings are
+    /// the slot's). UI thread.
+    pub fn settings_now(&self, uid: u64) -> Option<Vec<u8>> {
+        self.live_state(uid)
     }
 
     /// Reads every running plug-in's settings into the project, before it is saved.
@@ -877,18 +968,36 @@ impl PluginHost {
             if let Some(state) = state {
                 self.retired.push((*uid, state));
             }
+            // First of all, while the instance still runs (see `close_own_window`).
+            self.close_own_window(*uid);
             #[cfg(target_os = "macos")]
             {
-                self.windows.remove(uid);
                 // The watch goes before its unit (the engine frees that later).
                 self.watches.remove(uid);
-                self.handles.remove(uid);
+                if self.handles.remove(uid).is_some() {
+                    debug_log::info(Area::Plugin, format!("instance closed: slot {uid}"));
+                }
             }
             #[cfg(test)]
             self.fakes.remove(uid);
             self.params.remove(uid);
             self.read.remove(uid);
         }
+    }
+
+    /// Closes the own window of the plug-in in slot `uid`, if it has one open: its view is
+    /// taken out of the window and the window closed, here on the main thread. An instance
+    /// that goes away has this done before the engine is sent the command that replaces it:
+    /// the engine frees an instance only after it took that command, so its view is never
+    /// told it left its window by a plug-in that is gone. The rack unit stays, and opens the
+    /// window of the new instance (`show_units`).
+    fn close_own_window(&mut self, uid: u64) {
+        #[cfg(target_os = "macos")]
+        if self.windows.remove(&uid).is_some() {
+            debug_log::info(Area::Plugin, format!("window closed: slot {uid}"));
+        }
+        #[cfg(test)]
+        self.fake_windows.remove(&uid);
     }
 
     /// The settings the plug-ins in `opened` start with are the project's.
@@ -907,8 +1016,11 @@ impl PluginHost {
         #[cfg(target_os = "macos")]
         {
             for (uid, w) in &self.windows {
-                if !w.is_open() && self.units.get(uid).is_some_and(|u| !u.generic) {
-                    self.units.remove(uid);
+                if !w.is_open() {
+                    debug_log::info(Area::Plugin, format!("window closed: slot {uid}"));
+                    if self.units.get(uid).is_some_and(|u| !u.generic) {
+                        self.units.remove(uid);
+                    }
                 }
             }
             self.windows.retain(|_, w| w.is_open());
@@ -916,6 +1028,68 @@ impl PluginHost {
                 w.fit();
             }
         }
+    }
+
+    /// Whether slot `uid` currently has an open third-party plug-in window.
+    pub fn window_open(&self, uid: u64) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.windows.get(&uid).is_some_and(|w| w.is_open())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = uid;
+            false
+        }
+    }
+
+    /// The slot `uid` of the currently focused (key) third-party plug-in window, if any.
+    pub fn focused_window_uid(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            self.windows
+                .iter()
+                .find(|(_, w)| w.is_open() && w.is_focused())
+                .map(|(&uid, _)| uid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Any currently open third-party plug-in window's slot `uid`.
+    pub fn any_open_window_uid(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            self.windows
+                .iter()
+                .find(|(_, w)| w.is_open())
+                .map(|(&uid, _)| uid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// The running Audio Unit / VST 3 handle for slot `uid`, if open.
+    #[cfg(target_os = "macos")]
+    pub fn handle(&self, uid: u64) -> Option<&prowave_engine::plugin_handle::PluginHandle> {
+        self.handles.get(&uid)
+    }
+
+    /// The rack's last preset choice, including changes made with the mouse.
+    #[cfg(target_os = "macos")]
+    pub fn unit_presets(&self, uid: u64) -> Option<&crate::preset_bank::PresetBank> {
+        self.units.get(&uid)?.presets.as_ref()
+    }
+
+    /// Mutable access to an open rack unit's cached preset bank, so hardware preset stepping
+    /// keeps the Preset LCD in sync.
+    #[cfg(target_os = "macos")]
+    pub fn unit_presets_mut(&mut self, uid: u64) -> Option<&mut crate::preset_bank::PresetBank> {
+        self.units.get_mut(&uid)?.presets.as_mut()
     }
 
     /// Opens (or brings forward) the plug-in in slot `uid`: its rack unit, and its own window
@@ -947,8 +1121,14 @@ impl PluginHost {
                 return Ok(());
             }
             let h = self.handles.get(&uid).ok_or("the plug-in is not running")?;
-            let w = h.open_window(title)?;
+            let w = h.open_window(title).inspect_err(|e| {
+                debug_log::warn(
+                    Area::Plugin,
+                    format!("window of {title} (slot {uid}) did not open: {e}"),
+                );
+            })?;
             self.windows.insert(uid, w);
+            debug_log::info(Area::Plugin, format!("window opened: {title} (slot {uid})"));
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -996,23 +1176,39 @@ impl PluginHost {
                     (!auto.lane(target).is_empty())
                         .then(|| !auto.is_overridden(target) && auto.played(target, beat).is_some())
                 };
+                // The Side Chain menu, for a running effect of a track that has the input.
+                let key_sources: Vec<(usize, String)> = if self.takes_sidechain(p, ti, slot) {
+                    crate::sidechain::sources(p, ti)
+                        .into_iter()
+                        .map(|s| (s, format!("{} {}", s + 1, p.tracks[s].name)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let key_now = crate::sidechain::source_of(p, uid);
                 let at = crate::plugin_unit::Where {
                     badge: &badge,
                     strip: &strip,
                     name: &name,
                     bypassed,
                     automated: &automated,
+                    sidechain: (!key_sources.is_empty()).then_some((&key_sources[..], key_now)),
                 };
                 let Some(unit) = self.units.get_mut(&uid) else {
                     continue;
                 };
                 let out = crate::plugin_unit::draw(ctx, uid, unit, handle.as_ref(), &at);
+                if let Some(source) = out.sidechain {
+                    crate::sidechain::set_source(p, uid, source);
+                }
                 if let Some(h) = &handle {
                     for (key, value) in &out.edits {
                         h.edit(*key, *value);
                     }
-                    if let Some(n) = out.preset {
-                        h.set_preset(n);
+                    if let Some(idx) = out.preset_index {
+                        if let Some(bank) = unit.presets.as_mut() {
+                            bank.load_index(idx, h);
+                        }
                     }
                     if let Some(side) = out.compare {
                         unit.ab[unit.side] = h.state();
@@ -1141,6 +1337,13 @@ impl PluginHost {
             self.shape[i] = plugins
                 .as_ref()
                 .map_or((false, false), |t| (t.has_instrument(), t.has_effects()));
+            if self.keyed.len() <= i {
+                self.keyed.resize(i + 1, (0, 0, Vec::new()));
+            }
+            let made = self.keyed[i].0 + 1;
+            self.keyed[i] = plugins.as_ref().map_or((made, 0, Vec::new()), |t| {
+                (made, t.sidechain_inputs(), t.effect_latencies().to_vec())
+            });
             if engine.send(prowave_engine::Command::SetPlugins {
                 track: i as u16,
                 plugins,
@@ -1207,6 +1410,7 @@ impl PluginHost {
         max_frames: usize,
         failed: &mut Vec<String>,
     ) -> prowave_engine::PluginTrack {
+        self.opening_on = "Stereo Out".to_string();
         let effects = p
             .master_au_effects
             .iter_mut()
@@ -1238,6 +1442,7 @@ impl PluginHost {
         failed: &mut Vec<String>,
     ) -> prowave_engine::PluginTrack {
         let t = &mut p.tracks[i];
+        self.opening_on = format!("track {} \"{}\"", i + 1, t.name);
         let instrument = t
             .au_instrument
             .as_mut()
@@ -1320,15 +1525,15 @@ impl PluginHost {
                 return None;
             }
             opening(Some(&slot.id));
+            let began = std::time::Instant::now();
             let opened = match AuInstance::new(&info, sample_rate, max_frames) {
                 Ok(au) => {
                     if self.offline.is_some() {
                         au.set_offline_render(true);
                     }
                     let h = au.handle();
-                    if let Some(state) = &slot.state {
-                        h.set_state(state);
-                    }
+                    let restored = slot.state.as_ref().is_none_or(|state| h.set_state(state));
+                    self.log_opened(slot, began, restored);
                     // Its parameters, for the automation choosers. It is reachable, and its
                     // window watched, once the engine has it (`register_opened`).
                     let params = h
@@ -1350,12 +1555,44 @@ impl PluginHost {
                     Some(Box::new(au) as Box<dyn BlockProcessor>)
                 }
                 Err(e) => {
+                    log_open_failed(slot, &e);
                     failed.push(e);
                     None
                 }
             };
             opening(None);
             opened
+        }
+    }
+
+    /// The debug log's line for an Audio Unit or VST3 that opened: which one, in which slot
+    /// and on which track, how long it took, and whether its saved settings went in.
+    #[cfg(target_os = "macos")]
+    fn log_opened(&self, slot: &PluginSlot, began: std::time::Instant, restored: bool) {
+        let ms = began.elapsed().as_millis();
+        debug_log::info(
+            Area::Plugin,
+            format!(
+                "instance opened: {} ({}), slot {}, {}{}, {ms} ms",
+                slot.name,
+                slot.id,
+                slot.uid,
+                self.opening_on,
+                if self.offline.is_some() {
+                    ", for a bounce"
+                } else {
+                    ""
+                },
+            ),
+        );
+        if !restored {
+            debug_log::warn(
+                Area::Plugin,
+                format!(
+                    "state restore failed: {} ({}), slot {}: it runs with its default settings",
+                    slot.name, slot.id, slot.uid
+                ),
+            );
         }
     }
 
@@ -1374,6 +1611,10 @@ impl PluginHost {
             return Vec::new();
         };
         let mut out = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            self.opening_on = format!("track {} \"{}\"", i + 1, t.name);
+        }
         #[cfg(target_os = "macos")]
         for slot in t.au_effects.iter().filter(|s| !s.bypass) {
             // A copy: the running instance keeps its slot's uid to itself.
@@ -1401,6 +1642,16 @@ impl PluginHost {
         self.handles.get(&uid)
     }
 
+    /// How many Audio Units and VST3s are running.
+    pub(crate) fn running_count(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            self.handles.len()
+        }
+        #[cfg(not(target_os = "macos"))]
+        0
+    }
+
     /// For the control interface: whether the plug-in in slot `uid` has its own window open.
     pub(crate) fn window_is_open(&self, uid: u64) -> bool {
         #[cfg(target_os = "macos")]
@@ -1421,6 +1672,9 @@ impl PluginHost {
         {
             let window = self.windows.remove(&uid).is_some();
             let unit = self.units.remove(&uid).is_some();
+            if window {
+                debug_log::info(Area::Plugin, format!("window closed: slot {uid}"));
+            }
             window || unit
         }
         #[cfg(not(target_os = "macos"))]
@@ -1458,6 +1712,7 @@ impl PluginHost {
             return None;
         }
         opening(Some(&slot.id));
+        let began = std::time::Instant::now();
         // A bounce's plug-ins are told they process offline.
         let _offline = self
             .offline
@@ -1467,9 +1722,8 @@ impl PluginHost {
             match Vst3Instance::new(std::path::Path::new(&path), &cid, sample_rate, max_frames) {
                 Ok(inst) => {
                     let h = inst.handle();
-                    if let Some(state) = &slot.state {
-                        h.set_state(state);
-                    }
+                    let restored = slot.state.as_ref().is_none_or(|state| h.set_state(state));
+                    self.log_opened(slot, began, restored);
                     // Its automatable parameters, as normalized values (VST3's own range).
                     let list = (0..h.parameter_count())
                         .filter_map(|k| {
@@ -1491,6 +1745,7 @@ impl PluginHost {
                     Some(Box::new(inst) as Box<dyn prowave_engine::BlockProcessor>)
                 }
                 Err(e) => {
+                    log_open_failed(slot, &e);
                     failed.push(e);
                     None
                 }
@@ -1619,6 +1874,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a plug-in's teardown did, in the order it happened.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Teardown {
+        /// The window of the plug-in in this slot was closed.
+        WindowClosed(u64),
+        /// The engine was sent the command that replaces this track's plug-ins (`MASTER_TRACK`:
+        /// the Stereo Out's). Only after it does the engine free the instances it replaces.
+        Replaced(u16),
+    }
+
+    pub(crate) type TeardownLog = std::sync::Arc<std::sync::Mutex<Vec<Teardown>>>;
+
+    /// A stand-in for a plug-in's open window: closing it (dropping it) is noted.
+    pub(crate) struct FakeWindow {
+        uid: u64,
+        log: TeardownLog,
+    }
+
+    impl Drop for FakeWindow {
+        fn drop(&mut self) {
+            if let Ok(mut log) = self.log.lock() {
+                log.push(Teardown::WindowClosed(self.uid));
+            }
+        }
+    }
+
+    impl PluginHost {
+        /// The user opens the window of the stand-in plug-in in slot `uid`.
+        pub(crate) fn open_fake_window(&mut self, uid: u64, log: &TeardownLog) {
+            assert!(self.fakes.contains_key(&uid), "the plug-in runs");
+            let log = log.clone();
+            self.fake_windows.insert(uid, FakeWindow { uid, log });
+        }
+    }
+
+    /// A [`FakeSink`] that notes when it is sent a command that replaces plug-ins.
+    #[derive(Default)]
+    pub(crate) struct NotingSink {
+        pub(crate) sink: FakeSink,
+        pub(crate) log: TeardownLog,
+    }
+
+    impl PluginSink for NotingSink {
+        fn sample_rate(&self) -> u32 {
+            self.sink.sample_rate()
+        }
+        fn send(&mut self, cmd: prowave_engine::Command) -> bool {
+            let replaced = match &cmd {
+                prowave_engine::Command::SetPlugins { track, .. } => Some(*track),
+                prowave_engine::Command::SetMasterPlugins(_) => Some(prowave_engine::MASTER_TRACK),
+                _ => None,
+            };
+            let taken = self.sink.send(cmd);
+            if let (true, Some(track), Ok(mut log)) = (taken, replaced, self.log.lock()) {
+                log.push(Teardown::Replaced(track));
+            }
+            taken
+        }
+        fn can_replace_state(&mut self) -> bool {
+            self.sink.can_replace_state()
+        }
+    }
+
     /// A project with one instrument track holding a stand-in plug-in with `settings`, the
     /// host running it, and an Undo history: the app after the plug-in was put in its slot.
     pub(crate) fn project_with_fake(
@@ -1730,6 +2048,85 @@ pub(crate) mod tests {
         sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
         assert!(history.undo(&mut p));
         assert_eq!(settings_of(&p, uid).as_deref(), Some(&b"two"[..]));
+    }
+
+    /// Where in `log` each entry is (panics when it is not there).
+    fn place(log: &TeardownLog, what: &Teardown) -> usize {
+        let log = log.lock().expect("the log");
+        log.iter()
+            .position(|e| e == what)
+            .unwrap_or_else(|| panic!("{what:?} is not in {log:?}"))
+    }
+
+    #[test]
+    fn a_removed_plugins_window_is_closed_before_the_engine_is_told_to_replace_it() {
+        let (mut p, mut host, mut history, sink, uid) = project_with_fake(b"one");
+        let ti = p.tracks.len() - 1;
+        let log = TeardownLog::default();
+        let mut sink = NotingSink {
+            sink,
+            log: log.clone(),
+        };
+        host.open_fake_window(uid, &log);
+        p.tracks[ti].au_instrument = None;
+        sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
+        assert!(
+            place(&log, &Teardown::WindowClosed(uid)) < place(&log, &Teardown::Replaced(ti as u16)),
+            "{:?}",
+            log.lock()
+        );
+    }
+
+    #[test]
+    fn a_plugin_put_beside_another_closes_the_others_window_before_the_engine_replaces_both() {
+        let (mut p, mut host, mut history, sink, uid) = project_with_fake(b"one");
+        let ti = p.tracks.len() - 1;
+        let log = TeardownLog::default();
+        let mut sink = NotingSink {
+            sink,
+            log: log.clone(),
+        };
+        host.open_fake_window(uid, &log);
+        // A second plug-in on the track: every instance of the track is made anew. With no
+        // room in the engine nothing is closed, since nothing is replaced yet.
+        p.tracks[ti]
+            .au_effects
+            .push(PluginSlot::new("fake:fx", "Fake: FX"));
+        sink.sink.room = Some(0);
+        sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
+        assert!(log.lock().expect("the log").is_empty());
+        assert!(host.fake(uid).is_some(), "the old instance still runs");
+
+        sink.sink.room = None;
+        sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
+        assert_eq!(
+            *log.lock().expect("the log"),
+            [Teardown::WindowClosed(uid), Teardown::Replaced(ti as u16)]
+        );
+        assert!(host.fake(uid).is_some(), "the new instance runs");
+    }
+
+    #[test]
+    fn a_plugin_whose_track_moves_has_its_window_closed_before_any_track_is_replaced() {
+        let (mut p, mut host, mut history, mut sink, uid) = project_with_fake(b"low");
+        let below = p.tracks.len() - 1;
+        let mut above = p.tracks[below].clone();
+        above.au_instrument = Some(PluginSlot::new("fake:other", "Fake: Other"));
+        p.tracks.insert(below, above);
+        sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
+        let log = TeardownLog::default();
+        let mut sink = NotingSink {
+            sink,
+            log: log.clone(),
+        };
+        host.open_fake_window(uid, &log);
+        // The track above is deleted: the plug-in's track moves up, and its instance on the
+        // old track is replaced.
+        p.tracks.remove(below);
+        sync_with_history(&mut host, &mut p, &mut history, &mut sink, 512);
+        let log = log.lock().expect("the log");
+        assert_eq!(log.first(), Some(&Teardown::WindowClosed(uid)), "{log:?}");
+        assert!(log.len() > 1, "tracks were replaced: {log:?}");
     }
 
     #[test]
@@ -2172,6 +2569,7 @@ pub(crate) mod tests {
                         name,
                         bypassed: Some(false),
                         automated: &none,
+                        sidechain: None,
                     };
                     crate::plugin_unit::draw(ui.ctx(), uid, &mut unit, handle.as_ref(), &at);
                 },

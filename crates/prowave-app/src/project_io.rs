@@ -543,10 +543,22 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
             folded: t.folded,
             hidden: t.hidden,
             vca: t.vca,
+            key_id: t.key_id,
             midi_port: t.midi_port.clone(),
             midi_channel: t.midi_channel,
             midi_program: t.midi_program,
             midi_bank: t.midi_bank,
+            midi_in_port: t.midi_io.in_port.clone(),
+            midi_in_channel: t.midi_io.in_channel,
+            midi_outs: t
+                .midi_io
+                .outs
+                .iter()
+                .map(|d| prowave_project::MidiOutDoc {
+                    port: d.port.clone(),
+                    channel: d.channel,
+                })
+                .collect(),
             soundfont: t.soundfont.as_ref().map(|s| s.path.clone()),
             soundfont_bank: t.soundfont.as_ref().map_or(0, |s| s.bank),
             soundfont_program: t.soundfont.as_ref().map_or(0, |s| s.program),
@@ -693,6 +705,7 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
                     loop_beats: r.params.loop_beats,
                     color: r.params.color.map(|c| [c.r(), c.g(), c.b()]),
                     groove_q: r.params.groove_q,
+                    rack_source: r.params.rack_source,
                     pattern: match r.generated.as_ref().map(|g| &g.source) {
                         Some(Generator::Pattern(p)) => Some(pattern_to_doc(p)),
                         _ => None,
@@ -767,6 +780,10 @@ pub fn to_doc(p: &Project) -> (ProjectDoc, Vec<MediaFile>) {
         midi_clock_in: p.midi_clock_in.clone(),
         show_master_track: p.show_master_track,
         pane_heights: p.pane_heights.clone(),
+        last_bounce: p
+            .last_bounce
+            .as_ref()
+            .map(crate::bounce_target::Target::to_doc),
         header_hidden: p
             .header_hidden
             .iter()
@@ -961,6 +978,7 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
                     loop_beats: finite_in(r.loop_beats, 0.0, MAX_BEATS, 0.0),
                     color: r.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)),
                     groove_q: r.groove_q.map(|q| q.min(crate::rack_follow::MAX_GROOVE_Q)),
+                    rack_source: r.rack_source.filter(|(_, beat)| beat.is_finite()),
                 },
             };
             // A Flex edit plays its recording until its sound is made again: from the same
@@ -1021,10 +1039,30 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
             folded: t.folded,
             hidden: t.hidden,
             vca: t.vca,
+            key_id: t.key_id,
             midi_port: port_name(&t.midi_port),
             midi_channel: t.midi_channel.clamp(1, 16),
             midi_program: t.midi_program.map(|p| p.min(127)),
             midi_bank: t.midi_bank.map(|b| b.min(16383)),
+            midi_io: crate::midi_routing::TrackMidi {
+                in_port: port_name(&t.midi_in_port),
+                in_channel: if t.midi_in_channel <= 16 {
+                    t.midi_in_channel
+                } else {
+                    0
+                },
+                outs: t
+                    .midi_outs
+                    .iter()
+                    .filter_map(|d| {
+                        Some(crate::midi_routing::MidiDest {
+                            port: port_name(&Some(d.port.clone()))?,
+                            channel: d.channel.clamp(1, 16),
+                        })
+                    })
+                    .take(crate::midi_routing::MAX_OUTS - 1)
+                    .collect(),
+            },
             soundfont: soundfont_of(t),
             au_instrument: t.au_instrument.as_ref().map(plugin_slot),
             au_effects: t.au_effects.iter().map(plugin_slot).collect(),
@@ -1079,6 +1117,10 @@ pub fn from_doc(doc: &ProjectDoc, media_dir: &Path, ctx: &egui::Context) -> (Pro
         .filter(|(_, h)| h.is_finite() && **h > 0.0)
         .map(|(k, h)| (k.clone(), h.min(10_000.0)))
         .collect();
+    p.last_bounce = doc
+        .last_bounce
+        .as_ref()
+        .and_then(crate::bounce_target::Target::from_doc);
     p.header_hidden = doc
         .header_hidden
         .iter()
@@ -1315,6 +1357,7 @@ fn plugin_doc(s: &crate::plugins::PluginSlot) -> prowave_project::PluginDoc {
         state: crate::plugins::encode_state(&s.state),
         bypass: s.bypass,
         format: crate::plugins::format_label(&s.id).to_lowercase(),
+        sidechain: s.sidechain.unwrap_or(0),
     }
 }
 
@@ -1333,6 +1376,7 @@ fn plugin_slot(d: &prowave_project::PluginDoc) -> crate::plugins::PluginSlot {
         state: crate::plugins::decode_state(&d.state),
         bypass: d.bypass,
         uid: crate::plugins::new_uid(),
+        sidechain: (d.sidechain != 0).then_some(d.sidechain),
     }
 }
 
@@ -1917,6 +1961,87 @@ pub(crate) mod tests {
             (16, 1)
         );
         assert_eq!(r.tracks[0].midi_port, None);
+    }
+
+    #[test]
+    fn tracks_keep_their_midi_input_and_their_other_destinations() {
+        use crate::midi_routing::{MidiDest, TrackMidi};
+        let mut p = Project::empty();
+        p.tracks.clear();
+        let mut ext = Track::new("Synth", TrackKind::ExternalMidi);
+        ext.midi_port = Some("Moog Muse".into());
+        ext.midi_channel = 1;
+        ext.midi_io = TrackMidi {
+            in_port: Some("OP-1".into()),
+            in_channel: 3,
+            outs: vec![
+                MidiDest {
+                    port: "Subsequent 25".into(),
+                    channel: 1,
+                },
+                MidiDest {
+                    port: "Moog Muse".into(),
+                    channel: 2,
+                },
+            ],
+        };
+        p.tracks.push(ext);
+        p.tracks.push(Track::new("Piano", TrackKind::Instrument));
+        let (doc, _) = to_doc(&p);
+        let (q, _) = from_doc(&doc, Path::new("."), &egui::Context::default());
+        assert_eq!(q.tracks[0].midi_io, p.tracks[0].midi_io);
+        assert_eq!(
+            q.tracks[1].midi_io,
+            TrackMidi::default(),
+            "All, no more outs"
+        );
+        // The device is kept by name whether or not it is connected.
+        assert_eq!(doc.tracks[0].midi_in_port.as_deref(), Some("OP-1"));
+        // A track on its defaults writes none of the new fields: the file is as it was
+        // before them, and an older version of the program reads the first port and channel.
+        let text = serde_json::to_string(&doc).unwrap();
+        let piano = serde_json::to_string(&doc.tracks[1]).unwrap();
+        assert!(text.contains("\"midi_outs\"") && text.contains("\"midi_in_port\""));
+        for field in ["midi_in_port", "midi_in_channel", "midi_outs"] {
+            assert!(!piano.contains(field), "{field}");
+        }
+        assert_eq!(doc.tracks[0].midi_port.as_deref(), Some("Moog Muse"));
+        assert_eq!(doc.tracks[0].midi_channel, 1);
+        // A file from before the fields opens with every input on All and one destination.
+        let mut old: serde_json::Value = serde_json::to_value(&doc).unwrap();
+        for t in old["tracks"].as_array_mut().unwrap() {
+            let t = t.as_object_mut().unwrap();
+            for field in ["midi_in_port", "midi_in_channel", "midi_outs"] {
+                t.remove(field);
+            }
+        }
+        let old: prowave_project::ProjectDoc = serde_json::from_value(old).unwrap();
+        let (r, _) = from_doc(&old, Path::new("."), &egui::Context::default());
+        assert_eq!(r.tracks[0].midi_io, TrackMidi::default());
+        assert_eq!(r.tracks[0].midi_port.as_deref(), Some("Moog Muse"));
+        // A hand-edited file cannot give a channel the MIDI cable does not have, a nameless
+        // port or more destinations than a track has.
+        let mut bad = doc.clone();
+        bad.tracks[0].midi_in_channel = 99;
+        bad.tracks[0].midi_in_port = Some(String::new());
+        bad.tracks[0].midi_outs = (0..20)
+            .map(|n| prowave_project::MidiOutDoc {
+                port: if n == 0 {
+                    String::new()
+                } else {
+                    format!("P{n}")
+                },
+                channel: 40,
+            })
+            .collect();
+        let (r, _) = from_doc(&bad, Path::new("."), &egui::Context::default());
+        let io = &r.tracks[0].midi_io;
+        assert_eq!((io.in_port.clone(), io.in_channel), (None, 0));
+        assert_eq!(io.outs.len(), crate::midi_routing::MAX_OUTS - 1);
+        assert!(io
+            .outs
+            .iter()
+            .all(|d| d.channel == 16 && !d.port.is_empty()));
     }
 
     #[test]

@@ -521,6 +521,7 @@ fn spawn_scan() {
 
 /// One pass over the VST 3 folders: the cache and the list of classes are brought up to date.
 fn scan_once() {
+    let began = Instant::now();
     let bundles = all_bundles();
     let cache = load_cache();
     let (scans, report) = rescan(
@@ -533,8 +534,29 @@ fn scan_once() {
         crate::plugins::quarantine(id);
     }
     save_cache(&scans);
+    let classes = classes_of(&scans);
+    crate::debug_log::info(
+        crate::debug_log::Area::Plugin,
+        format!(
+            "VST3 scan: {} bundles ({} from the cache, {} scanned, {} failed, {} crashed or hung, {} skipped as quarantined), {} plug-ins, {:.1} s",
+            bundles.len(),
+            report.cached,
+            report.ok,
+            report.failed.len(),
+            report.quarantined.len(),
+            report.skipped.len(),
+            classes.len(),
+            began.elapsed().as_secs_f64()
+        ),
+    );
+    for (path, why) in report.failed.iter().chain(&report.quarantined) {
+        crate::debug_log::warn(
+            crate::debug_log::Area::Plugin,
+            format!("VST3 scan: {path}: {why}"),
+        );
+    }
     if let Ok(mut c) = CLASSES.lock() {
-        *c = Some(classes_of(&scans));
+        *c = Some(classes);
     }
     if !report.quarantined.is_empty() {
         let names: Vec<String> = report

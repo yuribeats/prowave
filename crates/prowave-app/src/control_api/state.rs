@@ -504,6 +504,17 @@ pub fn track_json(p: &Project, ids: &Ids, ti: usize, regions: bool, notes: bool)
     if t.kind == TrackKind::ExternalMidi {
         o.insert("midi_port".into(), json!(t.midi_port));
         o.insert("midi_channel".into(), t.midi_channel.into());
+        let outs: Vec<Value> = crate::midi_routing::destinations(t)
+            .into_iter()
+            .map(|(port, channel)| json!({"port": port, "channel": channel}))
+            .collect();
+        o.insert("midi_outputs".into(), outs.into());
+    }
+    if crate::midi_routing::holds_midi(t) {
+        o.insert(
+            "midi_input".into(),
+            json!({"port": t.midi_io.in_port, "channel": t.midi_io.in_channel}),
+        );
     }
     o.insert("effects".into(), Value::Array(effects_json(p, ti)));
     let sends: Vec<Value> = t

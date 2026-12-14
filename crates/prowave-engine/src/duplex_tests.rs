@@ -87,6 +87,7 @@ fn info(in_skip: usize, in_channels: usize, out_channels: usize) -> DuplexInfo {
         buffer_frames: 64,
         in_channels,
         out_channels,
+        stereo_out: (0, 1),
         in_skip,
         input_latency_frames: 0,
         output_latency_frames: 0,
@@ -117,6 +118,36 @@ fn interleaved(
 
 mod pure {
     use super::*;
+
+    #[test]
+    fn startup_rechecks_a_late_usb_pair_without_changing_a_working_route() {
+        let mut requested = Devices {
+            output: Some("desk".into()),
+            input: Some("desk".into()),
+            with_input: true,
+        };
+        let fallback = (Some("display"), Some("mic"));
+        let mut devices = vec![DeviceInfo {
+            uid: "second".into(),
+            name: "Audio Interface".into(),
+            inputs: 16,
+            outputs: 16,
+            default_input: true,
+            default_output: true,
+        }];
+        assert!(!requested.retry_after_fallback(fallback, &devices));
+        devices[0].uid = "desk".into();
+        devices[0].inputs = 0;
+        assert!(!requested.retry_after_fallback(fallback, &devices));
+        devices[0].inputs = 16;
+        assert!(requested.retry_after_fallback(fallback, &devices));
+        assert!(!requested.retry_after_fallback((Some("desk"), Some("desk")), &devices));
+        requested.output = None;
+        assert!(requested.retry_after_fallback(fallback, &devices));
+        requested.input = None;
+        assert!(!requested.retry_after_fallback(fallback, &devices));
+    }
+
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1208,6 +1239,133 @@ mod pure {
         assert_eq!(extra_latency_frames(u32::MAX, 1, 1), u32::MAX);
         assert_eq!(extra_latency_frames(1, u32::MAX, 0), u32::MAX);
         assert_eq!(extra_latency_frames(0, 1, u32::MAX), u32::MAX);
+    }
+    // ---- the Stereo Out's pair of output channels
+
+    /// A context whose closure plays `tone(f, 0)` left and `tone(f, 1)` right the way the
+    /// engine's renderer does: on the block's `stereo_out`, silence elsewhere.
+    fn stereo_ctx(info: &DuplexInfo) -> Ctx<impl FnMut(Block<'_>)> {
+        let mut ctx = Ctx::new(|b: Block<'_>| {
+            let frames = b.output.len() / b.out_channels;
+            let mix = interleaved(frames, 2, 0, tone);
+            crate::output::place_stereo(b.output, b.out_channels, b.stereo_out, &mix);
+        });
+        ctx.configure(info);
+        ctx
+    }
+
+    /// What a device of `channels` channels should get: the mix on `pair`, silence elsewhere.
+    fn mix_on(frames: usize, channels: usize, pair: (usize, usize)) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|f| {
+                (0..channels).map(move |c| {
+                    if c == pair.0 {
+                        tone(f, 0)
+                    } else if c == pair.1 {
+                        tone(f, 1)
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_mix_plays_on_the_chosen_pair_and_every_other_channel_is_silent() {
+        let mut sixteen = info(0, 0, 16);
+        sixteen.stereo_out = (12, 13);
+        let mut ctx = stereo_ctx(&sixteen);
+        let mut out = Region::stale(8 * 16);
+        run(&mut ctx, &[], &[out.buffer(16)]);
+        assert_eq!(out.samples(), mix_on(8, 16, (12, 13)));
+        assert!(out.intact());
+    }
+
+    #[test]
+    fn the_chosen_pair_is_found_in_a_device_of_several_streams() {
+        let mut sixteen = info(0, 0, 16);
+        sixteen.stereo_out = (12, 13);
+        let mut ctx = stereo_ctx(&sixteen);
+        let mut streams: Vec<Region> = (0..8).map(|_| Region::stale(8 * 2)).collect();
+        let bufs: Vec<AudioBuffer> = streams.iter_mut().map(|r| r.buffer(2)).collect();
+        run(&mut ctx, &[], &bufs);
+        for (i, stream) in streams.iter().enumerate() {
+            if i == 6 {
+                assert_eq!(stream.samples(), interleaved(8, 2, 0, tone));
+            } else {
+                assert!(stream.samples().iter().all(|x| *x == 0.0), "stream {i}");
+            }
+            assert!(stream.intact());
+        }
+    }
+
+    #[test]
+    fn a_pair_the_other_way_round_swaps_left_and_right() {
+        let mut four = info(0, 0, 4);
+        four.stereo_out = (3, 2);
+        let mut ctx = stereo_ctx(&four);
+        let mut out = Region::stale(4 * 4);
+        run(&mut ctx, &[], &[out.buffer(4)]);
+        assert_eq!(out.samples(), mix_on(4, 4, (3, 2)));
+    }
+
+    #[test]
+    fn the_first_two_channels_are_the_pair_unless_another_is_given() {
+        let mut ctx = stereo_ctx(&info(0, 0, 6));
+        let mut out = Region::stale(4 * 6);
+        run(&mut ctx, &[], &[out.buffer(6)]);
+        assert_eq!(out.samples(), mix_on(4, 6, (0, 1)));
+    }
+
+    #[test]
+    fn a_pair_the_device_does_not_have_is_not_passed_to_the_callback() {
+        for (outs, pair) in [(2, (12, 13)), (16, (3, 3)), (16, (15, 16)), (1, (0, 1))] {
+            let mut i = info(0, 0, outs);
+            i.stereo_out = pair;
+            let (mut ctx, _) = ctx_for(&i, false);
+            ctx.configure(&i);
+            assert_eq!(ctx.stereo_out, (0, 1), "{outs} outputs, pair {pair:?}");
+        }
+        // More channels than are written: a pair beyond them is not one.
+        let mut wide = info(0, 0, MAX_OUT_CHANNELS + 8);
+        wide.stereo_out = (MAX_OUT_CHANNELS, MAX_OUT_CHANNELS + 1);
+        let (ctx, _) = ctx_for(&wide, false);
+        assert_eq!(ctx.stereo_out, (0, 1));
+    }
+
+    #[test]
+    fn a_mono_device_gets_the_left_channel() {
+        let mut ctx = stereo_ctx(&info(0, 0, 1));
+        let mut out = Region::stale(4);
+        run(&mut ctx, &[], &[out.buffer(1)]);
+        assert_eq!(out.samples(), mix_on(4, 1, (0, 1)));
+    }
+
+    #[test]
+    fn a_new_device_brings_its_own_pair() {
+        let mut sixteen = info(0, 0, 16);
+        sixteen.stereo_out = (12, 13);
+        let mut ctx = stereo_ctx(&sixteen);
+        ctx.configure(&info(0, 0, 2));
+        let mut out = Region::stale(4 * 2);
+        run(&mut ctx, &[], &[out.buffer(2)]);
+        assert_eq!(out.samples(), mix_on(4, 2, (0, 1)));
+    }
+
+    #[test]
+    fn an_aggregate_keeps_the_output_devices_pair() {
+        use crate::output::stereo_out;
+        // A 16-out interface joined with a 2-in, 2-out one: the aggregate has 18 outputs,
+        // the interface's 16 first, and those are the stream's.
+        let (_, _, outs) = channel_layout(18, 18, Some((16, 16)), true);
+        assert_eq!(outs, 16);
+        assert_eq!(stereo_out(Some((13, 14)), None, outs), (12, 13));
+        // The input device's outputs (17 and 18 of the aggregate) are never a pair.
+        assert_eq!(stereo_out(Some((17, 18)), None, outs), (0, 1));
+        // Speakers joined with a 16-in, 16-out interface as the input: 2 outputs are ours.
+        let (_, _, outs) = channel_layout(18, 18, Some((2, 2)), true);
+        assert_eq!(stereo_out(Some((1, 2)), Some((13, 14)), outs), (0, 1));
     }
 }
 

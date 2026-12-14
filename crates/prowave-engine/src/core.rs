@@ -2,8 +2,8 @@
 //! no allocation, no locks, no syscalls. Unit-testable without an audio device.
 use crate::arp::{ArpEvent, ArpRunner, ArpSettings};
 use crate::clock::song_position;
-use crate::disk::{Block, ClipShared};
-use crate::fx::{Chain, Pdc, MAX_FX_PARAMS};
+use crate::disk::{Block, ClipShared, BLOCK_FRAMES, HEAD_BLOCKS};
+use crate::fx::{Chain, Pdc, Sidechain, MAX_FX_PARAMS};
 use crate::gain_smoothing::GainRamp;
 use crate::monitor::{InputFeed, MonitorTrack, MAX_MONITORS};
 use crate::mtc::{MtcGenerator, MtcMessage};
@@ -259,6 +259,11 @@ impl Song {
     }
 }
 
+/// How many frames a clip may stay silent after the playhead jumped (a locate, a cycle wrap
+/// whose start was not ready) while the disk thread reads the new place, before it counts as
+/// a disk that is too slow: half a second at 48 kHz.
+const CATCH_UP_FRAMES: u32 = 24_000;
+
 /// The longest an offline clip waits for the disk thread before it gives the frame up.
 const OFFLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -282,6 +287,28 @@ pub struct AudioClip {
     /// Played by an engine with no sound card: a frame the disk thread has not read yet is
     /// waited for instead of being left out.
     wait: bool,
+    /// The frame the blocks of generation `gen` were asked from.
+    from: u64,
+    /// Nothing of generation `gen` has been played yet: the ring still starts at `from`.
+    fresh: bool,
+    /// Frames the clip may still be silent for after a jump without it being an underrun.
+    catch_up: u32,
+    /// Frames left out while the disk thread caught up with a jump (not underruns).
+    jump_gaps: u32,
+    /// The loop head: the blocks the clip plays at the cycle start, kept here so that a
+    /// cycle wrap (or Play from the cycle start) has them at once. The disk thread reads
+    /// them once for each request and sends them through `head_rx`.
+    head_rx: Option<Consumer<Block>>,
+    /// The blocks received, in order. Room for [`HEAD_BLOCKS`] is made when the clip is.
+    head: Vec<Block>,
+    head_gen: u16,
+    /// The first frame of the loop head asked for; `None`: the clip needs none.
+    head_start: Option<u64>,
+    /// The clip is playing out of `head`.
+    head_play: bool,
+    /// `head` is of an earlier request and is still being played: it is emptied when the
+    /// clip has left it.
+    head_stale: bool,
 }
 
 /// Non-destructive region edits (Logic Pro: Region Inspector Gain, Fade In/Out, Reverse).
@@ -381,7 +408,59 @@ impl AudioClip {
             pos: 0,
             underruns: 0,
             wait: false,
+            from: 0,
+            fresh: true,
+            catch_up: 0,
+            jump_gaps: 0,
+            head_rx: None,
+            head: Vec::new(),
+            head_gen: 0,
+            head_start: None,
+            head_play: false,
+            head_stale: false,
         }
+    }
+
+    /// Gives the clip the ring its loop head comes through. Not on the audio thread: it
+    /// makes the room the head is kept in.
+    pub(crate) fn with_head(mut self, rx: Consumer<Block>) -> Self {
+        self.head = Vec::with_capacity(HEAD_BLOCKS);
+        self.head_rx = Some(rx);
+        self
+    }
+
+    /// Where the cycle starts in the clip, in frames (negative: before the clip); `None`
+    /// when there is no cycle or the clip does not play in it. Asks the disk thread for the
+    /// blocks there when the place has changed.
+    fn set_head(&mut self, offset: Option<i64>) {
+        if self.head_rx.is_none() {
+            return;
+        }
+        let start = offset
+            .filter(|o| *o < self.len_frames as i64)
+            .map(|o| o.max(0) as u64);
+        if start == self.head_start {
+            return;
+        }
+        self.head_start = start;
+        self.head_gen = self.head_gen.wrapping_add(1);
+        if self.head_play {
+            self.head_stale = true;
+        } else {
+            self.head.clear();
+        }
+        self.shared.request_head(self.head_gen, start);
+    }
+
+    /// The frames `start..end` the loop head holds, when all of it has arrived.
+    fn head_range(&self) -> Option<(u64, u64)> {
+        let start = self.head_start?;
+        if self.head_stale {
+            return None;
+        }
+        let frames = (self.len_frames - start).min((HEAD_BLOCKS * BLOCK_FRAMES) as u64);
+        (self.head.len() == frames.div_ceil(BLOCK_FRAMES as u64) as usize)
+            .then_some((start, start + frames))
     }
 
     /// The clip for an engine with no sound card ([`crate::Engine::offline`]): it waits for
@@ -419,19 +498,71 @@ impl AudioClip {
     /// Continue playback `offset` frames into the clip (negative: before it starts).
     fn reposition(&mut self, offset: i64) {
         self.pos = offset;
-        self.gen = self.gen.wrapping_add(1);
-        self.cur = None;
         let want = self.pos.clamp(0, self.len_frames as i64) as u64;
-        self.shared.request(self.gen, want);
+        // The loop head holds this place (a cycle wrap, Play from the cycle start): it is
+        // played from there, and the disk thread goes on after it.
+        if let Some((start, end)) = self.head_range() {
+            if (start..end).contains(&want) {
+                self.head_play = true;
+                self.catch_up = 0;
+                if !(self.fresh && self.from == end) {
+                    self.ask_from(end);
+                }
+                return;
+            }
+        }
+        // Nothing of what was asked for has been played, and it starts where the clip is
+        // to go on (a region the playhead has not reached, or is past): it stays.
+        if self.fresh && self.from == want && !self.head_play {
+            return;
+        }
+        self.head_play = false;
+        self.ask_from(want);
+        self.catch_up = CATCH_UP_FRAMES;
     }
 
-    /// Once per callback: drop stale blocks so the disk thread gets ring space back.
+    /// Asks the disk thread for the clip's blocks from `frame` on, as a new generation.
+    fn ask_from(&mut self, frame: u64) {
+        self.gen = self.gen.wrapping_add(1);
+        self.cur = None;
+        self.from = frame;
+        self.fresh = true;
+        self.shared.request(self.gen, frame);
+    }
+
+    /// Once per callback: drop stale blocks so the disk thread gets ring space back, and
+    /// take in the loop head's blocks.
     fn service(&mut self) {
         while self.cur.as_ref().is_none_or(|b| b.gen != self.gen) {
             match self.rx.pop() {
-                Ok(b) if b.gen == self.gen => self.cur = Some(b),
+                Ok(b) if b.gen == self.gen => {
+                    self.cur = Some(b);
+                }
                 Ok(_) => self.cur = None,
                 Err(_) => break,
+            }
+        }
+        if self.head_stale && !self.head_play {
+            self.head.clear();
+            self.head_stale = false;
+        }
+        if self.head_stale {
+            return;
+        }
+        let Some(rx) = self.head_rx.as_mut() else {
+            return;
+        };
+        while let Ok(b) = rx.pop() {
+            let next = self
+                .head_start
+                .map(|s| s + (self.head.len() * BLOCK_FRAMES) as u64);
+            // A block of an earlier request is dropped; `head` never grows past the room
+            // made for it.
+            if b.gen == self.head_gen
+                && Some(b.start) == next
+                && self.head.len() < self.head.capacity()
+            {
+                self.head.push(b);
             }
         }
     }
@@ -443,6 +574,20 @@ impl AudioClip {
             return None;
         }
         let p = p as u64;
+        if self.head_play {
+            let first = self.head.first().map_or(u64::MAX, |b| b.start);
+            if let Some(i) = p.checked_sub(first) {
+                let i = i as usize;
+                if let Some(b) = self.head.get(i / BLOCK_FRAMES) {
+                    let i = i % BLOCK_FRAMES;
+                    if i < b.frames as usize {
+                        return Some((b.data[i * 2], b.data[i * 2 + 1]));
+                    }
+                }
+            }
+            // Past the head: the ring has what follows.
+            self.head_play = false;
+        }
         loop {
             if let Some(b) = &self.cur {
                 if b.gen == self.gen {
@@ -451,19 +596,32 @@ impl AudioClip {
                     }
                     if p < b.start + b.frames as u64 {
                         let i = (p - b.start) as usize * 2;
+                        // The first block after a jump may arrive after its last frame.
+                        // Catch-up ends when we actually play a sample from this request.
+                        self.catch_up = 0;
+                        self.fresh = false;
                         return Some((b.data[i], b.data[i + 1]));
                     }
                 }
                 self.cur = None;
             }
             match self.rx.pop() {
-                Ok(b) if b.gen == self.gen => self.cur = Some(b),
+                Ok(b) if b.gen == self.gen => {
+                    self.cur = Some(b);
+                }
                 Ok(_) => {}
                 Err(_) => {
                     if self.wait && self.wait_for_block() {
                         continue;
                     }
-                    self.underruns += 1;
+                    // The disk thread is still reading the place the playhead jumped to:
+                    // a short hole, not a slow disk.
+                    if self.catch_up > 0 {
+                        self.catch_up -= 1;
+                        self.jump_gaps += 1;
+                    } else {
+                        self.underruns += 1;
+                    }
                     return None;
                 }
             }
@@ -609,6 +767,15 @@ pub enum Command {
         pitch: u8,
         track: u16,
     },
+    /// Live MIDI controller message (pitch bend `0xe0`, channel pressure `0xd0`, sustain
+    /// `0xb0` CC 64, mod wheel `0xb0` CC 1, or any CC) sent immediately to `track`'s
+    /// instrument (plug-in, external MIDI, built-in synth, or SoundFont).
+    LiveControl {
+        track: u16,
+        status: u8,
+        data1: u8,
+        data2: u8,
+    },
     /// Makes `track` play an external instrument: its notes go out as [`MidiOutEvent`]s
     /// instead of sounding in the engine.
     SetTrackExternal {
@@ -657,6 +824,14 @@ pub enum Command {
     SetPdc {
         track: u16,
         pdc: Box<Pdc>,
+    },
+    /// The side-chain feeds of a strip's plug-in effects (see [`Sidechain`]): the sound of
+    /// other strips, taken after their effects and before their fader, reaches the side-chain
+    /// input of the effects named. The old feeds come back through the garbage queue. Send it
+    /// again after the strip's plug-ins are replaced: that stops its feeds.
+    SetSidechain {
+        track: u16,
+        sc: Box<Sidechain>,
     },
     /// Where a strip's signal goes: its sends, and for an Aux strip the bus it listens to.
     SetRoute {
@@ -740,6 +915,7 @@ impl Command {
                 | Self::SetConvolver { .. }
                 | Self::SetMasterInserts(_)
                 | Self::SetPdc { .. }
+                | Self::SetSidechain { .. }
                 | Self::SetAutomation(_)
                 | Self::SetInput(_)
                 | Self::SetPlugins { .. }
@@ -769,6 +945,7 @@ pub enum Garbage {
     Chain(Box<Chain>),
     Convolver(Box<crate::convolver::Convolver>),
     Pdc(Box<Pdc>),
+    Sidechain(Box<Sidechain>),
     Automation(Vec<AutoLane>),
     Input(Box<InputFeed>),
     SoundFont(Box<SfPlayer>),
@@ -860,8 +1037,13 @@ impl StateReader {
 /// Engine -> UI counters, all lock-free. The per-block state is in [`EngineState`].
 pub struct Shared {
     pub xruns: AtomicU32,
-    /// Callbacks in which a streamed clip had no data ready (disk too slow).
+    /// Callbacks in which a streamed clip had no data ready (disk too slow). The short hole
+    /// after the playhead jumped is not counted here but in `jump_gaps`.
     pub underruns: AtomicU32,
+    /// Callbacks in which a streamed clip was silent because the playhead had just jumped (a
+    /// locate while playing, Play in the callback of a locate) and the disk thread was still
+    /// reading the new place.
+    pub jump_gaps: AtomicU32,
     /// Highest DSP load (f32 bits, 1.0 = the whole callback budget) since the UI last read it.
     dsp_load_max: AtomicU32,
     /// The same for the playback (pre-render) thread: busy time over the audio it made.
@@ -891,6 +1073,7 @@ impl Shared {
         Self {
             xruns: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
+            jump_gaps: AtomicU32::new(0),
             dsp_load_max: AtomicU32::new(0),
             worker_load_max: AtomicU32::new(0),
             hal_overloads: Arc::new(AtomicU32::new(0)),
@@ -1130,6 +1313,11 @@ pub struct EngineCore {
     master_latency_ns: u64,
     /// Delay compensation per strip.
     pdc: Vec<Option<Box<Pdc>>>,
+    /// The side-chain feeds of each strip's plug-in effects; which strips feed one; and each
+    /// such strip's sound at this frame, after its effects and before its fader.
+    sidechain: Vec<Option<Box<Sidechain>>>,
+    sc_source: Vec<bool>,
+    sc_tap: Vec<(f32, f32)>,
     routes: Vec<Route>,
     /// Strips with effects or sends (processed in order), and Aux strips (processed after
     /// them, once the buses are full).
@@ -1400,6 +1588,9 @@ impl EngineCore {
             master_plugins: None,
             master_latency_ns: 0,
             pdc: (0..MAX_TRACKS).map(|_| None).collect(),
+            sidechain: (0..MAX_TRACKS).map(|_| None).collect(),
+            sc_source: vec![false; MAX_TRACKS],
+            sc_tap: vec![(0.0, 0.0); MAX_TRACKS],
             routes: vec![Route::default(); MAX_TRACKS],
             complex: Vec::with_capacity(MAX_TRACKS),
             aux: Vec::with_capacity(MAX_TRACKS),
@@ -1522,6 +1713,9 @@ impl EngineCore {
         }
         for pdc in self.pdc.iter_mut().flatten() {
             pdc.clear();
+        }
+        for sc in self.sidechain.iter_mut().flatten() {
+            sc.clear();
         }
         for line in self
             .content_lines
@@ -1881,6 +2075,60 @@ impl EngineCore {
         }
     }
 
+    /// Sends a live controller change (pitch bend, channel pressure, sustain, mod wheel, or CC)
+    /// immediately to `track`'s instrument (plug-in, external MIDI, built-in synth, or SoundFont).
+    /// Audio thread, zero allocation.
+    fn live_control(&mut self, track: u16, status: u8, data1: u8, data2: u8) {
+        let kind = status & 0xf0;
+        let d1 = data1 & 0x7f;
+        let d2 = data2 & 0x7f;
+        if let Some(Some(p)) = self.plugins.get_mut(track as usize) {
+            if p.has_instrument() {
+                let at = self.frame_i as u32;
+                p.push_midi(at, status, d1, d2);
+                return;
+            }
+        }
+        let Some((number, value)) = (match kind {
+            0xe0 => Some((128u8, u16::from(d1) | (u16::from(d2) << 7))),
+            0xd0 => Some((129u8, u16::from(d1))),
+            0xb0 => Some((d1, u16::from(d2))),
+            _ => None,
+        }) else {
+            return;
+        };
+        if !self
+            .track_external
+            .get(track as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            self.internal_control(ControlEvent {
+                beat: self.beat,
+                track,
+                number,
+                value,
+            });
+            return;
+        }
+        if number == 64 {
+            if let Some(down) = self.ext_sustain.get_mut(track as usize) {
+                *down = value >= 64;
+            }
+        }
+        let at_ns = self.stamp_for(false);
+        let _ = self.midi_out.push(MidiOutEvent {
+            track,
+            at_ns,
+            on: false,
+            pitch: number,
+            vel: value.min(127) as u8,
+            controller: true,
+            value,
+            ..MidiOutEvent::default()
+        });
+    }
+
     /// Sends a controller change to the external instrument of its track (once; the sustain
     /// pedal is remembered so a stop can let it up).
     fn send_control(&mut self, c: ControlEvent) {
@@ -2030,21 +2278,34 @@ impl EngineCore {
             .partition_point(|n| n.start_beat < self.beat);
         self.next_control = self.song.controls.partition_point(|c| c.beat < self.beat);
         self.chase_controls();
-        self.reposition_clips();
+        self.reposition_clips(true);
         self.mtc_locate();
     }
 
-    fn reposition_clips(&mut self) {
+    /// Puts every clip where the playhead is. `jumped`: the playhead moved (a locate, a cycle
+    /// wrap, a new song); otherwise only the tempo map changed, and a clip that is still
+    /// where it should be plays on undisturbed.
+    fn reposition_clips(&mut self, jumped: bool) {
         // Clips play in real time, so their offset is the time since the region start.
         let map = &self.tempo_map;
         let now = map.seconds_at(self.beat);
+        let cycle = self.cycle.map(|(s, e)| (map.seconds_at(s), e));
         for c in self.song.clips.iter_mut() {
             let start = map.seconds_at(c.start_beat);
             // Refresh on song/map changes and seeks. The region's end is constant
             // between these events, including while transport is stopped.
             c.end_beat = map.beat_at(start + c.len_frames as f64 / self.sr as f64);
+            // What the clip plays at the cycle start is kept ready for the wrap. One frame
+            // earlier, so that a wrap that rounds to the frame before finds it too.
+            c.set_head(cycle.and_then(|(cycle_start, cycle_end)| {
+                (c.start_beat < cycle_end)
+                    .then(|| ((cycle_start - start) * self.sr as f64).round() as i64 - 1)
+            }));
             let since = now - start;
-            c.reposition((since * self.sr as f64).round() as i64);
+            let offset = (since * self.sr as f64).round() as i64;
+            if jumped || (offset - c.pos).abs() > 2 {
+                c.reposition(offset);
+            }
         }
     }
 
@@ -2111,6 +2372,22 @@ impl EngineCore {
     fn sort_strips(&mut self) {
         self.complex.clear();
         self.aux.clear();
+        // The strips whose sound feeds a side chain: they run every frame, so the feed is
+        // silent when they are.
+        self.sc_source.fill(false);
+        for i in 0..MAX_TRACKS {
+            let Some(sc) = self.sidechain[i].as_ref() else {
+                continue;
+            };
+            for k in 0..crate::plugin_track::SC_SLOTS {
+                if let Some(f) = sc.feed(k) {
+                    if (f.source as usize) < MAX_TRACKS {
+                        self.sc_source[f.source as usize] = true;
+                    }
+                }
+            }
+        }
+        let keyed = |sc: &Option<Box<Sidechain>>| sc.as_ref().is_some_and(|s| !s.is_empty());
         for i in 0..MAX_TRACKS {
             let has_chain = self.chains[i].as_ref().is_some_and(|c| !c.fx.is_empty())
                 || self.plugins[i].is_some();
@@ -2119,12 +2396,26 @@ impl EngineCore {
             self.strip_kind[i] = if self.routes[i].bus_in > 0 {
                 self.aux.push(i as u16);
                 2
-            } else if has_chain || has_pdc || to_bus || self.routes[i].has_sends() {
-                self.complex.push(i as u16);
+            } else if has_chain
+                || has_pdc
+                || to_bus
+                || self.routes[i].has_sends()
+                || self.sc_source[i]
+            {
+                // A strip that hears a side chain runs after the others, so the feed it
+                // takes is this frame's (a feed from a strip that runs later is a frame old).
+                if !keyed(&self.sidechain[i]) {
+                    self.complex.push(i as u16);
+                }
                 1
             } else {
                 0
             };
+        }
+        for i in 0..MAX_TRACKS {
+            if self.strip_kind[i] == 1 && keyed(&self.sidechain[i]) {
+                self.complex.push(i as u16);
+            }
         }
     }
 
@@ -2258,8 +2549,25 @@ impl EngineCore {
         }
         if let Some(p) = self.plugins[t].as_mut() {
             if p.has_effects() {
+                if let Some(sc) = self.sidechain[t].as_mut() {
+                    (xl, xr) = sc.delay_input(xl, xr);
+                    for k in 0..crate::plugin_track::SC_SLOTS {
+                        if let Some(f) = sc.feed(k) {
+                            let (kl, kr) = self
+                                .sc_tap
+                                .get(f.source as usize)
+                                .copied()
+                                .unwrap_or((0.0, 0.0));
+                            let (kl, kr) = sc.delay_key(k, kl, kr);
+                            p.key_in(self.frame_i, k, kl, kr);
+                        }
+                    }
+                }
                 (xl, xr) = p.through_effects(self.frame_i, xl, xr);
             }
+        }
+        if self.sc_source[t] {
+            self.sc_tap[t] = (finite_or_zero(xl), finite_or_zero(xr));
         }
         if let Some(pdc) = self.pdc[t].as_mut() {
             (xl, xr) = pdc.delay_before(xl, xr);
@@ -2518,6 +2826,10 @@ impl EngineCore {
                             i += 1;
                         }
                     }
+                    // The feeds were for the old plug-ins: none until they are set again.
+                    if let Some(sc) = self.sidechain[t].as_mut() {
+                        sc.turn_off();
+                    }
                     if let Some(old) = std::mem::replace(&mut self.plugins[t], plugins) {
                         // Plug-ins on the playback thread are freed there.
                         if old.is_away()
@@ -2625,7 +2937,7 @@ impl EngineCore {
             Command::SetTempoMap(map) => {
                 let old = std::mem::replace(&mut self.tempo_map, map);
                 self.give_back(Garbage::TempoMap(old));
-                self.reposition_clips();
+                self.reposition_clips(false);
                 // A tempo edit after the playhead leaves the time where it was.
                 if (self.tempo_map.seconds_at(self.beat) - self.mtc_secs).abs() > 0.001 {
                     self.mtc_locate();
@@ -2678,6 +2990,8 @@ impl EngineCore {
                     && start_beat >= 0.0
                     && end_beat > start_beat)
                     .then_some((start_beat, end_beat));
+                // The clips' loop heads follow the cycle; the clips play on where they are.
+                self.reposition_clips(false);
             }
             Command::SetTrackMix { track, mix } => {
                 if let Some(t) = self.song.tracks.get_mut(track as usize) {
@@ -2697,6 +3011,12 @@ impl EngineCore {
             }
             Command::NoteOff { pitch } => self.live_note_off(pitch, None),
             Command::NoteOffTrack { pitch, track } => self.live_note_off(pitch, Some(track)),
+            Command::LiveControl {
+                track,
+                status,
+                data1,
+                data2,
+            } => self.live_control(track, status, data1, data2),
             Command::SetTrackExternal { track, external } => {
                 if let Some(slot) = self.track_external.get_mut(track as usize) {
                     let was = std::mem::replace(slot, external);
@@ -2762,6 +3082,21 @@ impl EngineCore {
                     self.sort_strips();
                 } else {
                     self.give_back(Garbage::Pdc(pdc));
+                }
+            }
+            Command::SetSidechain { track, sc } => {
+                let t = track as usize;
+                if t < MAX_TRACKS {
+                    let map = sc.map();
+                    if let Some(old) = self.sidechain[t].replace(sc) {
+                        self.give_back(Garbage::Sidechain(old));
+                    }
+                    if let Some(p) = self.plugins[t].as_mut() {
+                        p.set_sidechain_map(map);
+                    }
+                    self.sort_strips();
+                } else {
+                    self.give_back(Garbage::Sidechain(sc));
                 }
             }
             Command::SetMasterInserts(chain) => {
@@ -3908,14 +4243,20 @@ impl EngineCore {
         for port in self.workers.iter().filter(|p| p.busy()) {
             port.wake();
         }
-        let mut underruns = 0;
+        let (mut underruns, mut jump_gaps) = (0, 0);
         for c in self.song.clips.iter_mut() {
             underruns += std::mem::take(&mut c.underruns).min(1);
+            jump_gaps += std::mem::take(&mut c.jump_gaps).min(1);
         }
         if underruns > 0 {
             self.shared
                 .underruns
                 .fetch_add(underruns, Ordering::Relaxed);
+        }
+        if jump_gaps > 0 {
+            self.shared
+                .jump_gaps
+                .fetch_add(jump_gaps, Ordering::Relaxed);
         }
         let shown = &mut self.shown;
         shown.position_beats = self.beat;
@@ -3991,6 +4332,47 @@ mod tests {
             pitch: 69,
             vel: 100,
             track: 0,
+        }
+    }
+
+    #[test]
+    fn a_late_block_after_a_jump_does_not_end_catch_up_until_a_sample_plays() {
+        for service_first in [false, true] {
+            let (mut tx, rx) = rtrb::RingBuffer::new(4);
+            let mut clip = AudioClip::new(
+                0,
+                0.0,
+                48_000,
+                ClipEdit::default(),
+                rx,
+                Arc::new(ClipShared::default()),
+            );
+            clip.reposition(512);
+            let generation = clip.gen;
+            let block = |start| Block {
+                gen: generation,
+                start,
+                frames: BLOCK_FRAMES as u32,
+                data: [0.5; BLOCK_FRAMES * 2],
+            };
+            // By the time the first block arrives the playhead has already passed it.
+            for _ in 0..BLOCK_FRAMES {
+                assert_eq!(clip.tick(), None);
+            }
+            assert!(tx.push(block(512)).is_ok());
+            if service_first {
+                clip.service();
+            }
+            assert_eq!(clip.tick(), None);
+            assert_eq!(clip.underruns, 0);
+            assert_eq!(clip.jump_gaps, BLOCK_FRAMES as u32 + 1);
+            assert!(tx.push(block(512 + BLOCK_FRAMES as u64)).is_ok());
+            for _ in 1..BLOCK_FRAMES {
+                assert_eq!(clip.tick(), Some((0.5, 0.5)));
+            }
+            // Once playback has caught up, a missing block is a real underrun.
+            assert_eq!(clip.tick(), None);
+            assert_eq!(clip.underruns, 1);
         }
     }
 
@@ -4697,6 +5079,93 @@ mod tests {
             .is_ok());
         e.process(&mut buf);
         assert!(e.plugin_tracks.is_empty());
+    }
+
+    /// A side chain: the sound of one strip, after its effects and before its fader, reaches
+    /// the side-chain input of an effect on another strip.
+    #[test]
+    fn a_side_chain_feeds_an_effect_the_sound_of_another_strip() {
+        use crate::fx::{KeyFeed, Sidechain};
+        use crate::plugin_track::tests::{Fake, KeyTap};
+        let (mut e, mut tx, _s) = rig();
+        // Track 0 plays a note with its fader all the way down; track 1 has the keyed effect.
+        let quiet = TrackMix {
+            gain_db: -200.0,
+            ..TrackMix::default()
+        };
+        let song = Song::new(vec![note(0.0, 64.0)], vec![quiet, TrackMix::default()]);
+        assert!(tx.push(Command::SetSong(Box::new(song))).is_ok());
+        let kick = PluginTrack::new(Some(Box::new(Fake::instrument())), Vec::new(), 256);
+        let bass = PluginTrack::new(None, vec![Box::new(KeyTap)], 256);
+        for (track, p) in [(0, kick), (1, bass)] {
+            assert!(tx
+                .push(Command::SetPlugins {
+                    track,
+                    plugins: Some(Box::new(p)),
+                })
+                .is_ok());
+        }
+        assert!(tx.push(Command::Play).is_ok());
+        let mut buf = vec![0.0f32; 128];
+        // The source's fader takes a moment to come down.
+        for _ in 0..200 {
+            e.process(&mut buf);
+        }
+        assert!(
+            buf.iter().all(|x| x.abs() < 1e-4),
+            "no side chain: the effect is silent and the source's fader is down: {}",
+            buf[0]
+        );
+        let feed = KeyFeed {
+            source: 0,
+            effect: 0,
+            delay: 0,
+        };
+        assert!(tx
+            .push(Command::SetSidechain {
+                track: 1,
+                sc: Box::new(Sidechain::new(&[feed], 0)),
+            })
+            .is_ok());
+        e.process(&mut buf);
+        assert_no_alloc::assert_no_alloc(|| e.process(&mut buf));
+        e.process(&mut buf);
+        assert!(
+            // The instrument plays 0.5; the Stereo Out's fader starts at 0.8.
+            buf.iter().all(|x| (*x - 0.4).abs() < 1e-3),
+            "the effect hears the source before its fader: {}",
+            buf[0]
+        );
+        // A feed that waits: its sound comes that many frames later.
+        let late = KeyFeed { delay: 64, ..feed };
+        assert!(tx.push(Command::Stop).is_ok());
+        for _ in 0..8 {
+            e.process(&mut buf);
+        }
+        assert!(buf.iter().all(|x| x.abs() < 1e-4), "stopped: {}", buf[0]);
+        assert!(tx
+            .push(Command::SetSidechain {
+                track: 1,
+                sc: Box::new(Sidechain::new(&[late], 0)),
+            })
+            .is_ok());
+        // The strip's plug-ins replaced: its feeds stop until they are set again.
+        let again = PluginTrack::new(None, vec![Box::new(KeyTap)], 256);
+        assert!(tx
+            .push(Command::SetPlugins {
+                track: 1,
+                plugins: Some(Box::new(again)),
+            })
+            .is_ok());
+        assert!(tx.push(Command::Play).is_ok());
+        for _ in 0..4 {
+            e.process(&mut buf);
+        }
+        assert!(
+            buf.iter().all(|x| x.abs() < 1e-4),
+            "no feed after the plug-ins changed: {}",
+            buf[0]
+        );
     }
 
     /// Plug-ins learn where each block starts: playing, the tempo, the signature and the
@@ -6346,6 +6815,108 @@ mod tests {
         assert!(c.sustain);
         c.apply(129, 127);
         assert_eq!(c.vibrato_cents(), 50.0);
+    }
+
+    #[test]
+    fn live_control_reaches_plugin_internal_and_external_instruments_without_alloc() {
+        use crate::plugin_track::BlockProcessor;
+        use std::sync::{Arc, Mutex};
+        struct MidiSpy(Arc<Mutex<Vec<(u8, u8, u8)>>>);
+        impl BlockProcessor for MidiSpy {
+            fn midi(&mut self, status: u8, d1: u8, d2: u8, _: u32) {
+                if let Ok(mut v) = self.0.lock() {
+                    if v.len() < v.capacity() {
+                        v.push((status, d1, d2));
+                    }
+                }
+            }
+            fn process(&mut self, _i: (&[f32], &[f32]), o: (&mut [f32], &mut [f32])) {
+                o.0.fill(0.0);
+                o.1.fill(0.0);
+            }
+            fn latency_seconds(&self) -> f64 {
+                0.0
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::with_capacity(16)));
+        let (mut e, mut tx, _s) = rig();
+        let Some(mut midi_out) = e.take_midi_out_reader() else {
+            panic!("midi_out reader");
+        };
+        let song = Song::new(
+            Vec::new(),
+            vec![
+                TrackMix::default(),
+                TrackMix::default(),
+                TrackMix::default(),
+            ],
+        );
+        assert!(tx.push(Command::SetSong(Box::new(song))).is_ok());
+        // Track 0: plugin instrument; Track 1: built-in synth; Track 2: external MIDI.
+        let p = PluginTrack::new(Some(Box::new(MidiSpy(seen.clone()))), Vec::new(), 256);
+        assert!(tx
+            .push(Command::SetPlugins {
+                track: 0,
+                plugins: Some(Box::new(p)),
+            })
+            .is_ok());
+        assert!(tx
+            .push(Command::SetTrackExternal {
+                track: 2,
+                external: true,
+            })
+            .is_ok());
+        let mut buf = vec![0.0f32; 128];
+        e.process(&mut buf);
+        // Prime the test spy's Mutex outside the audio-thread check (macOS pthread_mutex lazy init).
+        drop(seen.lock());
+
+        // Send pitch bend, mod wheel, sustain, channel pressure, and CC 74 to all 3 tracks.
+        let msgs = [
+            (0xe0, 0x7f, 0x7f), // max pitch bend
+            (0xb0, 1, 90),      // mod wheel
+            (0xb0, 64, 127),    // sustain down
+            (0xd0, 80, 0),      // channel pressure
+            (0xb0, 74, 100),    // brightness CC
+        ];
+        for track in 0u16..3 {
+            for (status, data1, data2) in msgs {
+                assert!(tx
+                    .push(Command::LiveControl {
+                        track,
+                        status,
+                        data1,
+                        data2,
+                    })
+                    .is_ok());
+            }
+        }
+        assert_no_alloc::assert_no_alloc(|| e.process(&mut buf));
+
+        let got = seen.lock().map(|v| v.clone()).unwrap_or_default();
+        assert_eq!(got, msgs, "plugin instrument receives all live controls");
+
+        let ctl = e.midi_ctl(1);
+        assert!(ctl.bend > 1.99, "internal synth pitch bend");
+        assert!((ctl.modulation - 90.0 / 127.0).abs() < 1e-4, "mod wheel");
+        assert!(ctl.sustain, "sustain pedal");
+        assert!((ctl.pressure - 80.0 / 127.0).abs() < 1e-4, "pressure");
+
+        let mut ext = Vec::new();
+        while let Ok(ev) = midi_out.pop() {
+            ext.push((ev.track, ev.controller, ev.pitch, ev.value));
+        }
+        assert_eq!(
+            ext,
+            vec![
+                (2, true, 128, 16383),
+                (2, true, 1, 90),
+                (2, true, 64, 127),
+                (2, true, 129, 80),
+                (2, true, 74, 100),
+            ],
+            "external MIDI track forwards all live controls"
+        );
     }
 
     /// A core whose track 0 plays an external instrument through an Arpeggiator, and the

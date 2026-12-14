@@ -11,6 +11,7 @@ static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisab
 static ALLOC_COUNTER: prowave_engine::rt_alloc::CountingAlloc =
     prowave_engine::rt_alloc::CountingAlloc;
 
+mod a49_hid;
 mod alloc_report;
 mod apple_loops;
 mod arp_patterns;
@@ -20,6 +21,7 @@ mod arrange_integration_tests;
 mod arrange_nav;
 mod arrange_select;
 mod arrange_zoom;
+mod audio_follow;
 mod audio_rec;
 mod automation;
 mod automation_ui;
@@ -29,7 +31,9 @@ mod bench;
 mod bottom_pane;
 mod bounce;
 mod bounce_in_place;
+mod bounce_target;
 mod bounce_ui;
+mod bus_order;
 mod channel_rack;
 mod clock_follow;
 mod clock_in;
@@ -37,8 +41,11 @@ mod colour_spectrogram;
 /// The control interface: another program drives the app over a Unix socket.
 #[cfg(unix)]
 mod control_api;
+mod controller_map;
 mod crash_log;
 mod cycle_area;
+mod debug_log;
+mod diagnostics;
 mod drag_modes;
 mod dsp_load_check;
 mod engine_mode;
@@ -46,6 +53,7 @@ mod engine_sync;
 mod event_list;
 mod fade_curve;
 mod fade_tool;
+mod fader_link;
 mod file_browser;
 mod file_commands;
 mod fit_grid;
@@ -69,6 +77,7 @@ mod kit_classify;
 mod kit_copy;
 mod kit_files;
 mod kit_library;
+mod kit_swap;
 mod lyrics;
 mod lyrics_ui;
 #[cfg(test)]
@@ -87,6 +96,8 @@ mod midi_fx_ui;
 mod midi_in;
 mod midi_monitor;
 mod midi_out;
+mod midi_overlap;
+mod midi_routing;
 mod midi_timing;
 mod mixer;
 mod model;
@@ -96,16 +107,21 @@ mod native_fx_ui;
 mod native_inst_ui;
 mod native_menu;
 mod note_edit;
+mod open_documents;
+mod output_pair;
 mod paint_image;
+mod param_rank;
 mod patches;
 mod pattern;
 mod piano_roll;
 mod piano_tools;
 mod pitch_editor;
+mod plugin_move;
 mod plugin_ratings;
 #[cfg(target_os = "macos")]
 mod plugin_unit;
 mod plugins;
+mod preset_bank;
 mod project_io;
 mod project_settings;
 /// The Channel Rack's swing and micro-timing for each drum class.
@@ -127,6 +143,7 @@ mod section_edit;
 mod select_similar;
 mod shuffle_edit;
 mod side_panes;
+mod sidechain;
 mod signature_track;
 mod smart_tempo;
 mod snap_grid;
@@ -147,6 +164,7 @@ mod theme_pictures;
 mod track_commands;
 mod track_dialogs;
 mod track_icons;
+mod track_reorder;
 mod track_selection;
 mod tracks_area;
 mod transform;
@@ -208,6 +226,13 @@ pub struct UiState {
     pub audio_rec: audio_rec::AudioRecorder,
     /// Capture Recording was asked for.
     pub capture_cmd: bool,
+    /// Help > Show Log in Finder or Copy Diagnostics was chosen.
+    pub debug_cmd: Option<diagnostics::Cmd>,
+    /// What the debug log last heard of the status line and of the engine's dropouts.
+    pub status_log: debug_log::StatusWatch,
+    pub overload_log: debug_log::OverloadReport,
+    /// Record was on at the last frame (the debug log writes when it goes on and off).
+    pub record_logged: bool,
     pub show_tips: bool,
     pub show_toolbar: bool,
     /// The Note Pad.
@@ -257,6 +282,8 @@ pub struct UiState {
     pub show_midi_monitor: bool,
     /// Musical Typing (Caps Lock).
     pub typing: musical_typing::Typing,
+    /// Where the keys held on the MIDI devices went down (see `midi_routing.rs`).
+    pub live_router: midi_routing::LiveRouter,
     pub midi_monitor: midi_monitor::Monitor,
     /// Window > Get Free Plug-ins.
     pub free_plugins: free_plugins::FreePlugins,
@@ -375,6 +402,10 @@ impl UiState {
             rec: recorder::Recorder::default(),
             audio_rec: audio_rec::AudioRecorder::default(),
             capture_cmd: false,
+            debug_cmd: None,
+            status_log: debug_log::StatusWatch::default(),
+            overload_log: debug_log::OverloadReport::default(),
+            record_logged: false,
             show_tips: false,
             show_toolbar: false,
             show_notes: false,
@@ -400,6 +431,7 @@ impl UiState {
             midi_panic: false,
             show_midi_monitor: false,
             typing: musical_typing::Typing::default(),
+            live_router: midi_routing::LiveRouter::default(),
             midi_monitor: midi_monitor::Monitor::default(),
             free_plugins: free_plugins::FreePlugins::default(),
             native_edits: Vec::new(),
@@ -485,9 +517,11 @@ impl UiState {
 struct App {
     project: Project,
     ui: UiState,
-    sync: Option<engine_sync::EngineSync>,
-    /// The Audio Units running on the tracks.
+    /// The Audio Units running on the tracks. Before `sync`, so that at the end of the program
+    /// it is dropped first: the plug-ins' windows are closed before the engine frees the
+    /// plug-ins (fields are dropped in this order).
     plugins: plugins::PluginHost,
+    sync: Option<engine_sync::EngineSync>,
     /// The `.prowave` file the project was opened from or last saved to.
     path: Option<std::path::PathBuf>,
     /// Content at the last open/save, to detect unsaved changes (see `file_commands`).
@@ -504,6 +538,8 @@ struct App {
     frames_since_record: u32,
     /// The MIDI keyboard (none while benchmarking).
     midi: Option<midi_in::MidiIn>,
+    /// Komplete Kontrol A49 HID + universal multi-controller auto-mapper (none while benchmarking).
+    controllers: Option<controller_map::ControllerMap>,
     /// Sends the notes of External MIDI tracks to their ports (none while benchmarking).
     midi_out: Option<midi_out::MidiOut>,
     /// Reads MIDI Time Code from the project's port (none while benchmarking).
@@ -586,6 +622,10 @@ impl App {
     }
 
     fn import(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        debug_log::info(
+            debug_log::Area::Project,
+            format!("import {}", path.display()),
+        );
         if midi_file::is_midi_path(path) {
             self.ui.status = Some(match midi_file::import_path(&mut self.project, path) {
                 Ok(n) => i18n::trf("imported {} tracks from {}", &[&n, &path.display()]),
@@ -607,6 +647,17 @@ impl App {
 }
 
 impl App {
+    /// MIDI regions were trimmed, merged or removed to keep them off each other when an edit
+    /// became an Undo step: the selection follows its regions.
+    pub(crate) fn follow_settled(&mut self) {
+        let settled = self.history.take_settled();
+        if !settled.is_empty() {
+            settled.follow_selection(&mut self.ui.tracks);
+            self.ui.tracks.prune(&self.project);
+            self.ui.piano.selected.clear();
+        }
+    }
+
     /// Records finished edits for Undo, and runs Undo / Redo. An edit is looked for when a
     /// gesture ends (button let go, key, menu) and every half second (menus in the macOS menu
     /// bar send no input events), never in the middle of a drag.
@@ -629,6 +680,10 @@ impl App {
         let recording = self.ui.rec.active() || self.ui.audio_rec.active();
         // A file being fitted to the grid: its drop and its fitting are one edit.
         let recording = recording || self.ui.fit.busy();
+        if self.ui.rec.active() {
+            // What is being recorded is merged with the MIDI regions under it, not put on them.
+            self.history.recording_seen();
+        }
         if !dragging
             && !recording
             && (gesture_ended || undo_cmd.is_some() || self.frames_since_record >= 30)
@@ -636,6 +691,7 @@ impl App {
             self.frames_since_record = 0;
             self.history
                 .record_followed(&mut self.project, &mut self.ui.flex);
+            self.follow_settled();
         }
         let changed = match undo_cmd {
             Some(undo::UndoCmd::Undo) => self
@@ -650,6 +706,7 @@ impl App {
             }
             None => false,
         };
+        self.follow_settled();
         if changed {
             // Track and region numbers may point elsewhere now.
             self.ui.tracks.clear_selection();
@@ -688,9 +745,13 @@ impl App {
         };
         input.sync(self.project.mtc_in.as_deref());
         // The keyboard input does not take the port the time code comes from.
+        // On Windows a port has one reader: the clock's port is left to the clock too.
         if let Some(midi) = self.midi.as_mut() {
-            midi.avoid(self.project.mtc_in.as_deref());
-            midi.prefer(self.project.midi_in_port.as_deref());
+            let clock = self.project.midi_clock_in.as_deref();
+            let taken: Vec<&str> = (self.project.mtc_in.as_deref().into_iter())
+                .chain(clock.filter(|_| cfg!(windows)))
+                .collect();
+            midi.avoid(&taken);
         }
         let mut events = Vec::new();
         input.poll(&mut events);
@@ -702,58 +763,110 @@ impl App {
         }
     }
 
-    /// MIDI keyboard notes: play them on the selected instrument and, while recording, put
-    /// them into the new region.
+    /// MIDI keyboard notes: each goes to the tracks that listen to its device and channel
+    /// (`midi_routing.rs`), is played there and, while recording or playing along, put into
+    /// those tracks' regions. What a track sounds and what it records is one list.
     fn play_and_record_midi(&mut self, ctx: &egui::Context) {
-        let mut input = Vec::new();
+        let mut events = Vec::new();
+        let mut default_port = None;
         if let Some(midi) = self.midi.as_mut() {
-            midi.poll(&mut input);
+            midi.poll(&mut events);
+            // The project's MIDI input is what "All" means while that port is connected.
+            default_port = (self.project.midi_in_port.clone()).filter(|port| midi.is_open(port));
         }
-        input.extend(self.ui.typing.take());
+        // Intercept hardware controller CCs (A49 knobs + additional MIDI controllers) before
+        // note/performance-CC routing. Performance CCs (Mod Wheel, Sustain, Pitch Bend, etc.)
+        // always stay in `events` and reach the armed instrument untouched.
+        if let Some(controllers) = self.controllers.as_mut() {
+            controllers.process_midi_events(
+                &mut events,
+                &mut self.project,
+                &mut self.plugins,
+                &mut self.ui,
+            );
+            controllers.tick(&mut self.project, &mut self.plugins, &mut self.ui, ctx);
+        }
         // Notes go where the song was heard when they were played, as audio takes do.
         let heard = self.heard_latency_us();
         self.ui.rec.set_heard_latency(heard);
         let p = &mut self.project;
         let s = &mut self.ui;
-        let track = s.rec.target().map_or(p.selected_track, |(t, _)| t);
-        let plays = p
-            .tracks
-            .get(track)
-            .is_some_and(|t| t.kind != model::TrackKind::Audio);
-        for note in &input {
-            if !plays {
-                break;
-            }
-            s.audition.push(match *note {
-                recorder::LiveNote::On { pitch, vel } => piano_roll::Audition::On {
-                    pitch,
-                    vel,
-                    track: track.min(usize::from(u16::MAX)) as u16,
-                },
-                recorder::LiveNote::Off { pitch } => piano_roll::Audition::Off { pitch },
-                // The engine has no sustain pedal, bend or pressure for the keys yet: they are
-                // only recorded.
-                recorder::LiveNote::Sustain { .. }
-                | recorder::LiveNote::Bend { .. }
-                | recorder::LiveNote::Pressure { .. } => continue,
-            });
+        let mut input: Vec<recorder::LiveNote> = Vec::new();
+        let mut deliveries = Vec::new();
+        for e in &events {
+            let incoming = midi_routing::Incoming {
+                device: Some(&e.device),
+                channel: e.channel,
+                note: e.note,
+            };
+            s.live_router
+                .route(p, default_port.as_deref(), incoming, &mut deliveries);
+            input.push(e.note);
         }
+        for note in s.typing.take() {
+            let incoming = midi_routing::Incoming {
+                device: None,
+                channel: 1,
+                note,
+            };
+            s.live_router
+                .route(p, default_port.as_deref(), incoming, &mut deliveries);
+            input.push(note);
+        }
+        midi_routing::auditions(p, &deliveries, &mut s.audition);
         // The Piano Roll's MIDI In: the keys played go into its region (step input).
+        let stepping = (s.bottom == Bottom::PianoRoll || s.piano_window) && s.piano.midi_in;
         if (s.bottom == Bottom::PianoRoll || s.piano_window) && !input.is_empty() {
             piano_roll::step_input(p, s, &input);
         }
-        // Record on an audio track is the audio recorder's (see `record_audio`).
-        let midi = if s.rec.active() || !audio_rec::takes_over(p) {
-            recorder::update(&mut s.rec, p, &input)
-        } else {
-            recorder::Outcome::Nothing
+        // Record on an audio track is the audio recorder's (see `record_audio`); what is
+        // played along is still kept.
+        let opts = recorder::Opts {
+            record: s.rec.by_record() || !audio_rec::takes_over(p),
+            auto: s.modes.record_played && !stepping,
         };
+        // Keys that step input put into the Piano Roll's region are not kept a second time.
+        let stepped = stepping && !p.recording;
+        let played: &[(usize, recorder::LiveNote)] = if stepped { &[] } else { &deliveries };
+        let midi = recorder::update_routed(&mut s.rec, p, opts, played);
         match midi {
             recorder::Outcome::Started(t, r) => {
                 s.tracks.select_only(t, r);
                 s.piano.selected.clear();
+                debug_log::info(
+                    debug_log::Area::Record,
+                    format!(
+                        "MIDI recording started on track {} \"{}\" at beat {:.2} ({})",
+                        t + 1,
+                        p.tracks.get(t).map_or("", |t| t.name.as_str()),
+                        p.position_beats,
+                        if s.rec.by_record() {
+                            "Record"
+                        } else {
+                            "played along"
+                        }
+                    ),
+                );
             }
             recorder::Outcome::Finished(kept) => {
+                debug_log::info(
+                    debug_log::Area::Record,
+                    match kept {
+                        Some((t, _)) => format!(
+                            "MIDI recording stopped: take kept on track {} \"{}\"",
+                            t + 1,
+                            p.tracks.get(t).map_or("", |t| t.name.as_str())
+                        ),
+                        None => "MIDI recording stopped: take discarded (nothing was played)"
+                            .to_string(),
+                    },
+                );
+                // Recorded over MIDI regions that were there: one region with the notes of
+                // all (Logic's Merge), never one on top of another.
+                let kept = kept.and_then(|(t, r)| {
+                    let merged = p.merge_midi_overlaps(t, Some(r));
+                    Some((t, merged.follow(t, r)?))
+                });
                 s.tracks.set_primary(kept);
                 s.piano.selected.clear();
             }
@@ -764,11 +877,19 @@ impl App {
         }
         if std::mem::take(&mut s.capture_cmd) {
             match recorder::capture(&mut s.rec, p) {
-                Some(region) => s.tracks.select_only(region.0, region.1),
+                Some((t, r)) => {
+                    debug_log::info(
+                        debug_log::Area::Record,
+                        format!("Capture Recording: a region made on track {}", t + 1),
+                    );
+                    // As a recording: merged with the MIDI regions it lands on.
+                    let merged = p.merge_midi_overlaps(t, Some(r));
+                    s.tracks.set_primary(merged.follow(t, r).map(|r| (t, r)));
+                }
                 None => s.status = Some(i18n::tr("Capture Recording: nothing was played").into()),
             }
         }
-        if s.rec.active() || !input.is_empty() {
+        if s.rec.active() || !deliveries.is_empty() || !input.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -798,10 +919,13 @@ impl App {
             if let Some(output) = s.mixer.inputs.take_output_change() {
                 if let Some(sync) = self.sync.as_mut() {
                     let input = sync.engine.device_uids().1;
+                    output_pair::apply();
                     if let Err(e) = sync.engine.set_devices(output, input) {
                         s.status = Some(i18n::trf("Cannot use that output: {}", &[&e]));
                     }
                     s.mixer.inputs.reopen();
+                    // The Audio settings show the new device and its outputs.
+                    s.audio_info = None;
                 }
             }
         }
@@ -892,14 +1016,63 @@ impl App {
     }
 }
 
+impl App {
+    /// Before every frame, for the debug log: the status line's text when it changes, the
+    /// engine's dropouts (counted by the audio thread in atomics) once a second at most, and
+    /// what the Help menu asked for.
+    fn debug_tick(&mut self, ctx: &egui::Context) {
+        use debug_log::{Area, Level};
+        if let Some(line) = self.ui.status_log.poll(self.ui.status.as_deref()) {
+            debug_log::write(Level::Info, Area::App, &line);
+        }
+        if let Some(sync) = self.sync.as_ref() {
+            let now = ctx.input(|i| i.time);
+            if let Some(line) = self.ui.overload_log.poll(now, sync.trouble()) {
+                debug_log::write(Level::Warn, Area::Audio, &line);
+            }
+        }
+        let p = &self.project;
+        if p.recording != self.ui.record_logged {
+            self.ui.record_logged = p.recording;
+            let line = if p.recording {
+                let armed: Vec<String> = (p.tracks.iter().enumerate())
+                    .filter(|(_, t)| t.rec)
+                    .map(|(i, t)| format!("{} \"{}\"", i + 1, t.name))
+                    .collect();
+                format!(
+                    "Record on at beat {:.2}: armed tracks: {}; selected track: {}",
+                    p.position_beats,
+                    if armed.is_empty() {
+                        "none".to_string()
+                    } else {
+                        armed.join(", ")
+                    },
+                    p.tracks.get(p.selected_track).map_or_else(
+                        || "none".to_string(),
+                        |t| format!("{} \"{}\"", p.selected_track + 1, t.name)
+                    )
+                )
+            } else {
+                format!("Record off at beat {:.2}", p.position_beats)
+            };
+            debug_log::write(Level::Info, Area::Record, &line);
+        }
+        if self.ui.debug_cmd.is_some() {
+            self.run_debug_cmd(ctx);
+        }
+    }
+}
+
 impl eframe::App for App {
     /// Before every frame, and when a control request arrives while the window is hidden:
     /// the requests that are waiting are run.
     #[cfg(unix)]
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         control_api::pump(self, ctx);
+        self.open_requested_files(ctx);
         // A bounce goes on while the window is hidden, too.
         bounce_ui::tend(self, ctx);
+        self.debug_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -907,7 +1080,11 @@ impl eframe::App for App {
         let _frame_time = bench::frame_timer();
         let dt = ctx.input(|i| i.stable_dt) as f64;
         #[cfg(not(unix))]
-        bounce_ui::tend(self, &ctx);
+        {
+            bounce_ui::tend(self, &ctx);
+            self.open_requested_files(&ctx);
+            self.debug_tick(&ctx);
+        }
         // Before anything reads the keyboard: Caps Lock and the keys that play notes.
         musical_typing::poll(&ctx, &mut self.ui.typing);
         musical_typing::show(&ctx, &mut self.ui.typing);
@@ -1031,8 +1208,11 @@ impl eframe::App for App {
                     (inst, fx, own)
                 })
                 .collect();
+            sync.plugin_keyed = (0..self.project.tracks.len())
+                .map(|i| self.plugins.keyed(i, sr))
+                .collect();
             sync.sync(&mut self.project);
-            let clock = !midi_out::clock_ports().is_empty();
+            let clock = !midi_out::clock_targets(self.project.midi_clock_in.as_deref()).is_empty();
             if clock != self.ui.midi_clock_sent
                 && sync
                     .engine
@@ -1250,6 +1430,18 @@ impl eframe::App for App {
 
         side_panes::tips(&ctx, &mut self.ui);
         native_fx_ui::show(&ctx, &mut self.project, &mut self.ui);
+        // A plug-in dragged in the Mixer was let go on a slot: it moves there (Option: a copy
+        // is put there) with the settings its running instance has now.
+        if let Some(d) = mixer::end_plugin_drag(&ctx, &mut self.ui.mixer) {
+            let _ = plugin_move::drop_effect(
+                &self.plugins,
+                &mut self.project,
+                d.uid,
+                d.strip,
+                d.at,
+                d.copy,
+            );
+        }
         piano_roll::show_window(&ctx, &mut self.project, &mut self.ui);
         vocal::frame(&ctx, &mut self.project, &mut self.ui);
         singer::frame(&ctx, &mut self.project, &mut self.ui);
@@ -1293,6 +1485,30 @@ impl eframe::App for App {
                     piano_roll::Audition::Off { pitch } => {
                         Some(prowave_engine::Command::NoteOff { pitch })
                     }
+                    piano_roll::Audition::OffTrack { track, .. }
+                        if usize::from(track) >= prowave_engine::MAX_TRACKS =>
+                    {
+                        None
+                    }
+                    piano_roll::Audition::OffTrack { pitch, track } => {
+                        Some(prowave_engine::Command::NoteOffTrack { pitch, track })
+                    }
+                    piano_roll::Audition::Control { track, .. }
+                        if usize::from(track) >= prowave_engine::MAX_TRACKS =>
+                    {
+                        None
+                    }
+                    piano_roll::Audition::Control {
+                        track,
+                        status,
+                        data1,
+                        data2,
+                    } => Some(prowave_engine::Command::LiveControl {
+                        track,
+                        status,
+                        data1,
+                        data2,
+                    }),
                 };
                 if cmd.is_some_and(|cmd| !sync.engine.send(cmd)) {
                     break;
@@ -1313,7 +1529,11 @@ impl eframe::App for App {
             self.run_midi_cmd(cmd);
         }
         if self.ui.settings_tab.is_some() && self.ui.audio_info.is_none() {
-            self.ui.audio_info = self.sync.as_ref().map(|s| s.audio_info());
+            self.ui.audio_info = self.sync.as_ref().map(|s| {
+                let (device, rate) = s.audio_info();
+                let pair = s.stereo_out();
+                (output_pair::label(&device, i18n::tr("Output"), pair), rate)
+            });
         }
         // Before the dialogs: the Return that closes one is not also Go to Beginning.
         key_commands::handle(&ctx, &mut self.project, &mut self.ui);
@@ -1354,10 +1574,19 @@ fn top_bar(ui: &mut egui::Ui, p: &mut Project, s: &mut UiState) {
 
 /// Log to stderr; `RUST_LOG` overrides the default (warnings, plus info from ProWave; the
 /// Vulkan loader's harmless layer-manifest warnings from `wgpu_hal` are hidden).
+///
+/// The same events go to the debug log's file whatever `RUST_LOG` says (`debug_log.rs`:
+/// nothing is written there until `debug_log::install` has run).
 fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,wgpu_hal=error,prowave=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .with(debug_log::FileLayer.with_filter(debug_log::FileLayer::filter()))
+        .init();
 }
 
 /// The Pro Wave logo, 256×256 with transparency (generated from dist/icons/prowave-1024.png).
@@ -1629,6 +1858,13 @@ fn main() -> eframe::Result {
     // Every panic is written to the crash log first (see crash_log.rs).
     crash_log::install();
     init_logging();
+    // The debug log's file (see debug_log.rs). A measuring run leaves it alone.
+    if !measuring {
+        if let Some(dir) = debug_log::default_dir() {
+            debug_log::install(&dir);
+        }
+        debug_log::info(debug_log::Area::App, diagnostics::start_line());
+    }
     i18n::init();
     project_io::remove_stale_media(std::time::Duration::from_secs(7 * 24 * 3600));
     let mut viewport = egui::ViewportBuilder::default()
@@ -1664,6 +1900,11 @@ fn main() -> eframe::Result {
         wgpu_options,
         ..Default::default()
     };
+    // Files opened from the Finder / `open` / the Dock arrive as Apple Events (see
+    // open_documents.rs); the listener goes in before the event loop starts.
+    if !measuring {
+        open_documents::install();
+    }
     let result = eframe::run_native(
         APP_NAME,
         opts,
@@ -1693,6 +1934,10 @@ fn main() -> eframe::Result {
                 let m = engine_mode::Modes::load();
                 m.io_of(m.mode)
             });
+            // Pictures and measurements play on the device's own pair.
+            if !measuring {
+                output_pair::apply();
+            }
             let sync = match prowave_engine::Engine::start_with_devices(buffer, output, input) {
                 Ok(e) => {
                     let mut sync = engine_sync::EngineSync::new(e, &project);
@@ -1707,7 +1952,7 @@ fn main() -> eframe::Result {
                     Some(sync)
                 }
                 Err(err) => {
-                    tracing::warn!("audio disabled: {err}");
+                    tracing::error!(target: "prowave::audio", "device open failed: {err}: audio is off");
                     audio_error =
                         Some(i18n::trf("No sound: {}. Check your audio device.", &[&err]));
                     None
@@ -1725,7 +1970,9 @@ fn main() -> eframe::Result {
                 bench: bench_out.clone().map(bench::Probe::new),
                 shots: shots_dir.clone().map(bench::LayoutShots::new),
                 frames_since_record: 0,
-                midi: (!measuring).then(midi_in::MidiIn::new),
+                midi: (!measuring).then(|| midi_in::MidiIn::new(Some(cc.egui_ctx.clone()))),
+                controllers: (!measuring)
+                    .then(|| controller_map::ControllerMap::start(Some(cc.egui_ctx.clone()))),
                 midi_out,
                 mtc_in: (!measuring).then(|| mtc_in::MtcIn::new(cc.egui_ctx.clone())),
                 clock_in: clock_in::ClockIn::default(),
@@ -1774,6 +2021,7 @@ fn main() -> eframe::Result {
                 }
                 app.ui.software_monitoring = audio_rec::software_monitoring();
                 app.ui.fit.on_drop = fit_grid::on_drop_setting();
+                app.ui.flex.auto.how = audio_follow::setting();
                 app.ui.modes = engine_mode::Modes::load();
                 let mode = app.ui.modes.mode;
                 // Low Latency Mode as it was left: the mode sets it, the menu can change it.
@@ -1782,6 +2030,8 @@ fn main() -> eframe::Result {
                 app.ui.low_latency = low_latency;
                 audio_rec::set_low_latency(low_latency);
                 app.ui.mixer.au_list = plugins::choices();
+                plugins::log_counts(&app.ui.mixer.au_list);
+                diagnostics::watch_audio_devices();
                 vst3_scan::start_background_scan();
                 if let Some(id) = plugins::check_last_crash() {
                     app.ui.status = Some(format!(
@@ -1938,6 +2188,7 @@ fn main() -> eframe::Result {
             }
             if !measuring {
                 app.ui.recent = recent_files::Recent::load();
+                open_documents::set_context(&cc.egui_ctx);
                 app.ui.ui_scale = ui_scale::load();
             }
             // `prowave song.prowave` opens a project; `prowave song.wav drums.aiff` imports each
@@ -1972,6 +2223,10 @@ fn main() -> eframe::Result {
     // The app (and with it the engine's open media files) is gone by now: the session folder
     // goes too, unless it holds a recovery copy for the next start.
     recovery::end_session();
+    match &result {
+        Ok(()) => debug_log::info(debug_log::Area::App, "quit"),
+        Err(e) => debug_log::error(debug_log::Area::App, format!("quit: {e}")),
+    }
     // OpenGL can't draw to this window: the app never started, so try the system's own API.
     let step = std::env::var(graphics::STEP_VAR)
         .ok()

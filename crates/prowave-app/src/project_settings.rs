@@ -390,10 +390,13 @@ fn sync(ui: &mut egui::Ui, p: &mut Project) {
     }
     // MIDI Clock goes to any number of ports (kept for this computer).
     row(ui, tr("Send MIDI Clock"), |ui| {
-        let on = crate::midi_out::clock_ports();
+        let on = crate::midi_out::clock_targets(p.midi_clock_in.as_deref());
         if on_key(ui, "clock_out", !on.is_empty()) {
             if on.is_empty() {
-                if let Some(first) = crate::midi_out::ports().first() {
+                if let Some(first) = crate::midi_out::ports()
+                    .iter()
+                    .find(|port| Some(*port) != p.midi_clock_in.as_ref())
+                {
                     crate::midi_out::set_clock_port(first, true);
                 }
             } else {
@@ -416,7 +419,11 @@ fn sync(ui: &mut egui::Ui, p: &mut Project) {
             }
             for name in ports {
                 let mut checked = on.contains(&name);
-                if ui.checkbox(&mut checked, &name).changed() {
+                let can_send = p.midi_clock_in.as_ref() != Some(&name);
+                if ui
+                    .add_enabled(can_send, egui::Checkbox::new(&mut checked, &name))
+                    .changed()
+                {
                     crate::midi_out::set_clock_port(&name, checked);
                 }
             }

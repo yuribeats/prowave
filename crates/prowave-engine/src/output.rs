@@ -12,7 +12,7 @@ use cpal::{
 };
 use rtrb::{Producer, RingBuffer};
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -76,6 +76,98 @@ impl CommandQueue {
             self.credits -= 1;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod stereo_out_tests {
+    use super::*;
+
+    #[test]
+    fn the_devices_preferred_pair_is_taken() {
+        assert_eq!(stereo_out(Some((13, 14)), None, 16), (12, 13));
+        assert_eq!(stereo_out(Some((1, 2)), None, 2), (0, 1));
+        assert_eq!(stereo_out(Some((16, 15)), None, 16), (15, 14));
+    }
+
+    #[test]
+    fn a_pair_the_device_does_not_have_falls_back_to_the_first_two() {
+        for bad in [(0, 1), (1, 0), (13, 13), (16, 17), (17, 18), (u32::MAX, 1)] {
+            assert_eq!(stereo_out(Some(bad), None, 16), (0, 1), "{bad:?}");
+        }
+        assert_eq!(stereo_out(None, None, 16), (0, 1));
+    }
+
+    #[test]
+    fn a_device_with_fewer_than_two_outputs_keeps_the_first_two() {
+        for outs in [0, 1] {
+            assert_eq!(stereo_out(Some((1, 2)), Some((1, 2)), outs), (0, 1));
+            assert_eq!(stereo_out(Some((1, 1)), None, outs), (0, 1));
+        }
+    }
+
+    #[test]
+    fn the_forced_pair_wins_when_the_device_has_it() {
+        assert_eq!(stereo_out(Some((1, 2)), Some((13, 14)), 16), (12, 13));
+        assert_eq!(stereo_out(None, Some((3, 4)), 4), (2, 3));
+        // Not on this device: the device's own pair, then the first two.
+        assert_eq!(stereo_out(Some((3, 4)), Some((13, 14)), 4), (2, 3));
+        assert_eq!(stereo_out(Some((9, 9)), Some((13, 14)), 4), (0, 1));
+    }
+
+    #[test]
+    fn the_forced_pair_is_kept_until_it_is_taken_back() {
+        // The only test that touches the setting.
+        assert_eq!(stereo_out_override(), None);
+        set_stereo_out_override(Some((13, 14)));
+        assert_eq!(stereo_out_override(), Some((13, 14)));
+        set_stereo_out_override(None);
+        assert_eq!(stereo_out_override(), None);
+    }
+
+    #[test]
+    fn the_mix_is_written_on_the_pair_and_silence_everywhere_else() {
+        let mix = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let mut out = [9.0f32; 3 * 16];
+        place_stereo(&mut out, 16, (12, 13), &mix);
+        for (f, frame) in out.as_chunks::<16>().0.iter().enumerate() {
+            for (c, s) in frame.iter().enumerate() {
+                let want = match c {
+                    12 => mix[f * 2],
+                    13 => mix[f * 2 + 1],
+                    _ => 0.0,
+                };
+                assert_eq!(*s, want, "frame {f} channel {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_two_channels_get_the_mix_as_before() {
+        let mix = [0.1f32, -0.2, 0.3, -0.4];
+        let mut stereo = [9.0f32; 4];
+        place_stereo(&mut stereo, 2, (0, 1), &mix);
+        assert_eq!(stereo, mix);
+        let mut six = [9.0f32; 12];
+        place_stereo(&mut six, 6, (0, 1), &mix);
+        assert_eq!(
+            six,
+            [0.1, -0.2, 0.0, 0.0, 0.0, 0.0, 0.3, -0.4, 0.0, 0.0, 0.0, 0.0]
+        );
+        // One channel: the left one, as before.
+        let mut mono = [9.0f32; 2];
+        place_stereo(&mut mono, 1, (0, 1), &mix);
+        assert_eq!(mono, [0.1, 0.3]);
+    }
+
+    #[test]
+    fn other_sample_formats_get_their_own_silence() {
+        let mut out = [7i16; 8];
+        place_stereo(&mut out, 4, (2, 3), &[1.0, -1.0, 0.0, 0.5]);
+        assert_eq!(&out[..2], &[0, 0]);
+        assert!(out[2] > 32_000 && out[3] < -32_000);
+        assert_eq!(&out[4..7], &[0, 0, 0]);
+        assert!(out[7] > 16_000);
     }
 }
 
@@ -508,6 +600,31 @@ mod queue_tests {
             "the plug-in of the refused command is gone when send returns"
         );
     }
+
+    /// What the app's debug log makes its dropout line from: the audio thread only counts a
+    /// callback the device missed, in an atomic. It allocates nothing, takes no lock and
+    /// writes nothing; the interface reads the count (`Shared::overloads`) and writes the line.
+    #[test]
+    fn counting_a_missed_callback_does_not_allocate() {
+        let (_tx, rx) = RingBuffer::<Command>::new(8);
+        let (gtx, _garbage) = RingBuffer::<Garbage>::new(GARBAGE_CAPACITY);
+        let shared = Arc::new(Shared::new());
+        let core = EngineCore::new(48_000, rx, gtx, shared.clone());
+        let mut renderer = Renderer::new(core, shared.clone(), 2, 48_000);
+        let mut data = [0.0f32; 256];
+        let mut before = 0;
+        assert_no_alloc::assert_no_alloc(|| {
+            // Two callbacks one after the other, then one that starts 768 frames late.
+            renderer.fill_timed(&mut data, 0, 0, 0.0);
+            renderer.fill_timed(&mut data, 0, 0, 128.0);
+            before = shared.late_callbacks.load(Ordering::Relaxed);
+            renderer.fill_timed(&mut data, 0, 0, 1024.0);
+        });
+        // (A callback slower than its buffer is counted too, so "at least".)
+        let after = shared.late_callbacks.load(Ordering::Relaxed);
+        assert!(after > before, "the missed callback is counted");
+        assert!(shared.overloads() >= after);
+    }
 }
 
 #[derive(Debug)]
@@ -673,9 +790,73 @@ pub(crate) struct Renderer {
     shared: Arc<Shared>,
     scratch: Vec<f32>,
     channels: usize,
+    /// The channels of a frame the stereo mix goes to (left, right), counted from 0.
+    pair: (usize, usize),
     sample_rate: u32,
     /// The device sample time the next callback should start at (negative: unknown).
     next_sample_time: f64,
+}
+
+/// The pair forced with [`set_stereo_out_override`]: left in the high half, right in the low
+/// one, 0 for none.
+static STEREO_OUT_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Makes the Stereo Out play on output channels `pair` (left, right, counted from 1) of
+/// every device opened from now on that has both, instead of the device's own preferred
+/// stereo pair; `None` goes back to the device's. A device that is open already keeps the
+/// pair it was opened with. Only the macOS duplex stream looks at it.
+pub fn set_stereo_out_override(pair: Option<(u32, u32)>) {
+    let packed = pair.map_or(0, |(l, r)| (u64::from(l) << 32) | u64::from(r));
+    STEREO_OUT_OVERRIDE.store(packed, Ordering::Relaxed);
+}
+
+/// What [`set_stereo_out_override`] was last given.
+pub fn stereo_out_override() -> Option<(u32, u32)> {
+    let packed = STEREO_OUT_OVERRIDE.load(Ordering::Relaxed);
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
+
+/// The two output channels the Stereo Out plays on, counted from 0, on a device with `outs`
+/// output channels. `forced` and `preferred` are pairs counted from 1 (the user's override
+/// and the device's preferred stereo pair); the first of them that names two different
+/// channels the device has is taken, else the first two channels. A device with fewer than
+/// two channels has no choice: `(0, 1)`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn stereo_out(
+    preferred: Option<(u32, u32)>,
+    forced: Option<(u32, u32)>,
+    outs: usize,
+) -> (usize, usize) {
+    let valid = |(l, r): (u32, u32)| {
+        let (l, r) = (l as usize, r as usize);
+        (l != r && (1..=outs).contains(&l) && (1..=outs).contains(&r)).then(|| (l - 1, r - 1))
+    };
+    forced
+        .and_then(valid)
+        .or_else(|| preferred.and_then(valid))
+        .unwrap_or((0, 1))
+}
+
+/// Writes `stereo` (interleaved left, right) into `chunk` (interleaved, `channels` per
+/// frame): left on channel `pair.0`, right on `pair.1`, silence on every other channel.
+pub(crate) fn place_stereo<T: SizedSample + FromSample<f32>>(
+    chunk: &mut [T],
+    channels: usize,
+    pair: (usize, usize),
+    stereo: &[f32],
+) {
+    let (mix, _) = stereo.as_chunks::<2>();
+    for (frame, [l, r]) in chunk.chunks_exact_mut(channels).zip(mix) {
+        for (c, s) in frame.iter_mut().enumerate() {
+            *s = T::from_sample(if c == pair.0 {
+                *l
+            } else if c == pair.1 {
+                *r
+            } else {
+                0.0
+            });
+        }
+    }
 }
 
 impl Renderer {
@@ -686,6 +867,7 @@ impl Renderer {
             // Pre-allocated once, before the stream starts; the callback never allocates.
             scratch: vec![0f32; MAX_BLOCK_FRAMES * 2],
             channels: channels.max(1),
+            pair: (0, 1),
             sample_rate,
             next_sample_time: -1.0,
         }
@@ -739,16 +921,7 @@ impl Renderer {
             let buf = &mut self.scratch[..frames * 2];
             let core = &mut self.core;
             crate::rt_alloc::guarded(|| core.process(buf));
-            for (i, frame) in chunk.chunks_exact_mut(channels).enumerate() {
-                let (l, r) = (buf[i * 2], buf[i * 2 + 1]);
-                for (c, s) in frame.iter_mut().enumerate() {
-                    *s = T::from_sample(match c {
-                        0 => l,
-                        1 => r,
-                        _ => 0.0,
-                    });
-                }
-            }
+            place_stereo(chunk, channels, self.pair, buf);
         }
         let load = dsp_load(started.elapsed(), data.len() / channels, self.sample_rate);
         self.shared.record_dsp_load(load);
@@ -803,18 +976,34 @@ impl Engine {
                 if devices.output.is_none() && devices.input.is_none() {
                     return Err(e);
                 }
-                tracing::warn!("{e}; using the default devices");
-                Self::start_duplex(
+                tracing::warn!(
+                    "device open failed ({e}): asked for output {}, input {}; falling back to the default devices",
+                    devices.output.as_deref().unwrap_or("the default"),
+                    devices.input.as_deref().unwrap_or("the default")
+                );
+                let mut fallback = Self::start_duplex(
                     buffer_frames,
                     &crate::duplex::Devices {
                         with_input: true,
                         ..Default::default()
                     },
-                )
+                )?;
+                // Do this once, while the engine is still empty. A later hot
+                // plug must never change a live monitor path or interrupt a take.
+                let active = fallback.device_uids();
+                let uids = (active.0.as_deref(), active.1.as_deref());
+                if devices.retry_after_fallback(uids, &crate::duplex::devices()) {
+                    if let Err(err) = fallback.set_devices(output, input) {
+                        tracing::warn!("could not reopen the saved audio devices ({err})");
+                    }
+                }
+                Ok(fallback)
             });
             match started {
                 Ok(engine) => return Ok(engine),
-                Err(e) => tracing::info!("duplex audio not available ({e}); using cpal"),
+                Err(e) => tracing::warn!(
+                    "device open failed ({e}): duplex audio not available; falling back to cpal"
+                ),
             }
         }
         let mut last = EngineError::NoOutputDevice;
@@ -937,6 +1126,7 @@ impl Engine {
                     }
                     // Another device can have another number of outputs.
                     renderer.channels = b.out_channels.max(1);
+                    renderer.pair = b.stereo_out;
                     renderer.fill_timed(b.output, b.output_latency_us, b.now_ns, b.sample_time);
                 }
             })
@@ -951,12 +1141,16 @@ impl Engine {
             .state
             .ok_or_else(|| EngineError::Backend("no state reader".into()))?;
         tracing::info!(
-            "audio {} (Core Audio duplex, {} frames at {} Hz, {} in / {} out, device latency in {} / out {} frames)",
+            "device opened: {} (output uid {}, input uid {}; Core Audio duplex, {} frames at {} Hz, {} in / {} out, Stereo Out on outputs {}-{}, device latency in {} / out {} frames)",
             info.device_name,
+            info.output_uid,
+            info.input_uid.as_deref().unwrap_or("none"),
             info.buffer_frames,
             info.sample_rate,
             info.in_channels,
             info.out_channels,
+            info.stereo_out.0 + 1,
+            info.stereo_out.1 + 1,
             info.input_latency_frames,
             info.output_latency_frames,
         );
@@ -1044,13 +1238,24 @@ impl Engine {
                 port.channels = info.in_channels.min(usize::from(u16::MAX)) as u16;
                 port.name = info.input_name.clone().unwrap_or_default();
             }
+            if let Err(e) = &result {
+                tracing::warn!(
+                    "device switch failed ({e}): asked for output {}, input {}",
+                    devices.output.as_deref().unwrap_or("the default"),
+                    devices.input.as_deref().unwrap_or("the default")
+                );
+            }
             tracing::info!(
-                "audio {} ({} frames at {} Hz, {} in / {} out)",
+                "device now: {} (output uid {}, input uid {}; {} frames at {} Hz, {} in / {} out, Stereo Out on outputs {}-{})",
                 info.device_name,
+                info.output_uid,
+                info.input_uid.as_deref().unwrap_or("none"),
                 info.buffer_frames,
                 info.sample_rate,
                 info.in_channels,
-                info.out_channels
+                info.out_channels,
+                info.stereo_out.0 + 1,
+                info.stereo_out.1 + 1,
             );
             return result.map(|_| ()).map_err(EngineError::Backend);
         }
@@ -1068,6 +1273,18 @@ impl Engine {
             return (Some(info.output_uid.clone()), info.input_uid.clone());
         }
         (None, None)
+    }
+
+    /// macOS: the output channels the Stereo Out plays on (left, right, counted from 1), as
+    /// decided when the device was opened; `None` when the engine is not on the duplex stream
+    /// (it then plays on the first two).
+    pub fn stereo_out(&self) -> Option<(usize, usize)> {
+        #[cfg(target_os = "macos")]
+        if let Output::Duplex(stream) = &self._output {
+            let (l, r) = stream.info().stereo_out;
+            return Some((l + 1, r + 1));
+        }
+        None
     }
 
     /// Whether [`Engine::duplex_input`] can give an input.

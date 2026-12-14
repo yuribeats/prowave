@@ -466,6 +466,7 @@ pub fn retime(
     old_classes: &[DrumClass],
     new: &Groove,
     new_classes: &[DrumClass],
+    groove_start: f32,
 ) -> usize {
     let mut moved = 0;
     for n in notes.iter_mut() {
@@ -475,10 +476,10 @@ pub fn retime(
         let (Some(oc), Some(nc)) = (old_classes.get(c), new_classes.get(c)) else {
             continue;
         };
-        let Some(cell) = cell_of(n.start, &old.play(*oc)) else {
+        let Some(cell) = cell_of(n.start + groove_start, &old.play(*oc)) else {
             continue;
         };
-        let to = new.play(*nc).place(cell);
+        let to = (new.play(*nc).place(cell) - groove_start).max(0.0);
         if to != n.start {
             n.start = to;
             moved += 1;
@@ -579,7 +580,7 @@ mod tests {
         let mut kick = Feel::default();
         kick.offsets[3] = 0.01;
         g.classes.insert(DrumClass::Kick, kick);
-        let moved = retime(&mut notes, base, &straight, &classes, &g, &classes);
+        let moved = retime(&mut notes, base, &straight, &classes, &g, &classes, 0.0);
         // The hats' "e" and "a" (8 of them) and the kick on sixteenth 4.
         assert_eq!(moved, 9);
         assert!((notes[1].start - 0.30).abs() < 1e-6);
@@ -587,18 +588,21 @@ mod tests {
         assert!((notes[17].start - 0.76).abs() < 1e-6);
         assert_eq!(notes[18].start, 1.105, "a note on no step stays");
         // Back to straight puts every note where it was.
-        retime(&mut notes, base, &g, &classes, &straight, &classes);
+        retime(&mut notes, base, &g, &classes, &straight, &classes, 0.0);
         for (k, n) in notes.iter().take(16).enumerate() {
             assert!((n.start - k as f32 * 0.25).abs() < 1e-6);
         }
         assert!((notes[17].start - 0.75).abs() < 1e-6);
         // A channel given another class takes that class's feel.
         let hats = [DrumClass::ClosedHat, DrumClass::ClosedHat];
-        retime(&mut notes, base, &straight, &classes, &g, &hats);
+        retime(&mut notes, base, &straight, &classes, &g, &hats, 0.0);
         assert!((notes[17].start - 0.80).abs() < 1e-6);
         // Notes of other pitches are not touched.
         let mut other = vec![note(10, 0.25)];
-        assert_eq!(retime(&mut other, base, &straight, &classes, &g, &hats), 0);
+        assert_eq!(
+            retime(&mut other, base, &straight, &classes, &g, &hats, 0.0),
+            0
+        );
     }
 
     #[test]
@@ -781,7 +785,7 @@ mod tests {
         let mut g = Groove::default();
         g.set_swing(Some(DrumClass::ClosedHat), 60.0, None);
         assert_eq!(
-            retime(&mut notes, base, &straight, &classes, &g, &classes),
+            retime(&mut notes, base, &straight, &classes, &g, &classes, 0.0),
             4
         );
         let f = g.play(DrumClass::ClosedHat);
@@ -791,11 +795,11 @@ mod tests {
         // Amounts to 0 and back: every hit where it was.
         let mut zero = g.clone();
         zero.swing_amount = 0.0;
-        retime(&mut notes, base, &g, &classes, &zero, &classes);
+        retime(&mut notes, base, &g, &classes, &zero, &classes, 0.0);
         for (n, c) in notes.iter().zip(cells) {
             assert!((f64::from(n.start) - c.straight()).abs() < 1e-6);
         }
-        retime(&mut notes, base, &zero, &classes, &g, &classes);
+        retime(&mut notes, base, &zero, &classes, &g, &classes, 0.0);
         for (n, c) in notes.iter().zip(cells) {
             assert!((n.start - f.place(c)).abs() < 1e-6);
         }

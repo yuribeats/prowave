@@ -564,6 +564,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_instruments_leave_headroom_and_saved_levels_keep_their_gain() -> Result<(), String> {
+        let mut overloaded = Vec::new();
+        for (id, previous) in [
+            (monstro::ID, 0.0),
+            (pluck::ID, -6.0),
+            (wave_draw::ID, -6.0),
+            (kick::ID, -6.0),
+        ] {
+            let info =
+                native_instrument_info(id).ok_or_else(|| format!("Missing instrument {id}"))?;
+            let k = info
+                .params
+                .iter()
+                .position(|p| p.name == "Level")
+                .ok_or_else(|| format!("Missing Level on {id}"))?;
+            let mut stored = info.defaults();
+            stored[k] = previous;
+            for (rate, block) in [(44100, 64), (48000, 512), (96000, 333)] {
+                let mut inst = open_native_instrument(id, rate, &[])
+                    .ok_or_else(|| format!("Cannot open {id} at {rate} Hz"))?;
+                let old = open_native_instrument(id, rate, &stored)
+                    .ok_or_else(|| format!("Cannot restore {id} at {rate} Hz"))?;
+                assert_eq!(old.param(k), previous);
+                let mut notes = Vec::new();
+                for n in [48, 52, 55, 59, 62, 65, 69, 72] {
+                    notes.push((13, 0x90, n, 127));
+                }
+                let (l, r) = play(&mut inst, rate as usize / 2, block, &notes);
+                let level = peak(&l).max(peak(&r));
+                if !(0.01..1.0).contains(&level) {
+                    overloaded.push((id, rate, level));
+                }
+            }
+        }
+        assert!(overloaded.is_empty(), "{overloaded:?}");
+        Ok(())
+    }
+
+    #[test]
     fn every_instrument_opens_with_its_defaults_and_ids_are_unique() {
         let all = native_instruments();
         assert!(!all.is_empty());

@@ -340,8 +340,10 @@ pub(crate) mod tests {
         press(h, p, s, Key::ArrowRight, NONE);
         assert_eq!(p.selected_track, 0);
         assert!(s.tracks.selection().is_empty());
-        // The selection is not saved, so stepping makes no undo step.
+        // The selection is not saved, so stepping makes no undo step. (The rig's "D" and "E"
+        // overlap, for Select Overlapped Regions; an opened project never has that.)
         s.piano_focus = false;
+        p.merge_all_midi_overlaps();
         let mut history = crate::undo::History::new(p);
         press(h, p, s, Key::ArrowDown, NONE);
         press(h, p, s, Key::ArrowRight, NONE);

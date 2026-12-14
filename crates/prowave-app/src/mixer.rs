@@ -11,10 +11,13 @@
 //! drawn but not functional yet.
 //!
 //! [`channel_strip`] is also used by the Inspector's two strips.
+use crate::fader_link::FaderLink;
 use crate::hw::{self, Cap, SlotKind};
 use crate::i18n::{tr, trf};
 use crate::model::{AutoTarget, Insert, Project, SendSlot, TrackKind, MAX_SENDS};
 use crate::theme::{self, Face};
+use crate::track_selection::Click;
+use crate::tracks_area::TracksView;
 use crate::widgets::{menu_title, popup_button};
 use crate::UiState;
 use egui::{
@@ -70,6 +73,38 @@ pub struct MixerView {
     /// The delay of each running Stereo Out plug-in in seconds, in chain order (shown on its
     /// slot).
     pub master_latency: Vec<f64>,
+    /// The fader being dragged and the strips that move with it (the selected strips, its mix
+    /// group), from the catch of the fader to its release.
+    pub fader_link: Option<crate::fader_link::FaderLink>,
+
+    /// The plug-in being dragged from its Audio FX slot to another (see [`end_plugin_drag`]).
+    pub plugin_drag: Option<PluginDrag>,
+}
+
+/// A plug-in effect dragged from its Audio FX slot (Logic: drag a plug-in to another slot or
+/// channel strip to move it there, Option-drag to copy it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginDrag {
+    /// Its slot's uid.
+    pub uid: u64,
+    /// What its slot shows, for the slot that follows the pointer.
+    pub name: String,
+    pub bypass: bool,
+    pub size: Vec2,
+    /// Where it would land if it were let go now: the strip (a track or [`MASTER_STRIP`]) and
+    /// the place among that strip's plug-in effects it goes in front of. The slot row under
+    /// the pointer sets it every frame ([`plugin_drop_zone`]).
+    pub target: Option<(usize, usize)>,
+}
+
+/// A plug-in let go on an Audio FX slot: what `plugin_move::drop_effect` is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginDrop {
+    pub uid: u64,
+    pub strip: usize,
+    pub at: usize,
+    /// Option was held: a copy is put there and the plug-in stays where it is.
+    pub copy: bool,
 }
 
 /// A channel strip's effects, sends, level and pan, as Copy Channel Strip keeps them.
@@ -126,6 +161,9 @@ impl Default for MixerView {
             au_list: Vec::new(),
             open_plugin: None,
             master_latency: Vec::new(),
+            fader_link: None,
+
+            plugin_drag: None,
         }
     }
 }
@@ -1374,6 +1412,12 @@ fn pan_knob(
         }
         out.started |= resp.drag_started();
         out.stopped |= resp.drag_stopped();
+        let shown = out.value.unwrap_or(value);
+        if let Some(value) = crate::hw::accessible_slider(&resp, shown, -1.0..=1.0, 0.01, "Pan") {
+            out.value = Some(value);
+            out.started = true;
+            out.stopped = true;
+        }
     }
     knurl_knob(g, c, d, value, true, hot);
     out
@@ -1505,6 +1549,14 @@ fn fader_and_meter(
         }
         out.started |= resp.drag_started();
         out.stopped |= resp.drag_stopped();
+        let shown = out.value.unwrap_or(db);
+        if let Some(value) =
+            crate::hw::accessible_slider(&resp, shown, -60.0..=6.0, 0.5, "Volume dB")
+        {
+            out.value = Some(value);
+            out.started = true;
+            out.stopped = true;
+        }
     }
     fader_cap(g, cap);
     out
@@ -1741,6 +1793,14 @@ fn send_slot(
     }
     if kresp.double_clicked() {
         send.level = 0.0;
+    }
+    let send_label = send
+        .bus
+        .map_or_else(|| "Send".to_string(), |b| format!("Bus {b} Send"));
+    if let Some(level) =
+        crate::hw::accessible_slider(&kresp, send.level, 0.0..=1.0, 0.01, &send_label)
+    {
+        send.level = level;
     }
     knurl_knob(
         g,
@@ -2417,7 +2477,19 @@ fn au_effect_slot(
         tip.push('\n');
         tip.push_str(&trf("Latency: {} ms", &[&format!("{:.1}", s * 1000.0)]));
     }
-    let resp = ui.interact(r, uid, Sense::click()).on_hover_text(tip);
+    let resp = ui
+        .interact(r, uid, Sense::click_and_drag())
+        .on_hover_text(tip);
+    // Dragged: it moves to the slot it is let go on, or is copied there with Option held.
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        v.plugin_drag = Some(PluginDrag {
+            uid: au.uid,
+            name: au.name.clone(),
+            bypass: au.bypass,
+            size: r.size(),
+            target: None,
+        });
+    }
     paint_strip_slot(
         g,
         r,
@@ -2460,6 +2532,146 @@ fn au_effect_slot(
     if let Some(act) = act {
         apply_plugin(p, v, i, j, act);
     }
+}
+
+/// While a plug-in is dragged ([`MixerView::plugin_drag`]): Audio FX row `k` of strip `i`,
+/// whose slot is `slot` with `gap` to the next, takes the pointer when it is over it. On the
+/// upper half of a plug-in the dragged one would go in front of it, on the lower half after
+/// it (an orange line between the slots); on the empty slot or under it, after the last (the
+/// empty slot is ringed). A plain drag onto either side of the plug-in itself, which moves
+/// nothing, and a row of a built-in effect an older project has, show no mark and take no
+/// drop.
+fn plugin_drop_zone(
+    ui: &Ui,
+    slot: Rect,
+    gap: f32,
+    p: &Project,
+    v: &mut MixerView,
+    i: usize,
+    k: usize,
+) {
+    let Some(drag) = v.plugin_drag.as_mut() else {
+        return;
+    };
+    let (pt, copy) = ui.input(|i| (i.pointer.interact_pos(), i.modifiers.alt));
+    let Some(pt) = pt else {
+        return;
+    };
+    let clip = ui.clip_rect();
+    if !slot.expand2(vec2(0.0, gap / 2.0)).contains(pt) || !clip.contains(pt) {
+        return;
+    }
+    let Some(j) = k.checked_sub(strip_inserts(p, i).len()) else {
+        return;
+    };
+    if !crate::plugin_move::takes_effects(p, i) {
+        return;
+    }
+    let count = p.strip_plugins(i).map_or(0, Vec::len);
+    let at = if j >= count {
+        count
+    } else if pt.y < slot.center().y {
+        j
+    } else {
+        j + 1
+    };
+    if !copy {
+        let stays = p
+            .find_au_effect(drag.uid)
+            .is_some_and(|(from, was)| from == i && (at == was || at == was + 1));
+        if stays {
+            return;
+        }
+    }
+    drag.target = Some((i, at));
+    let g = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("plugin drop mark"),
+        ))
+        .with_clip_rect(clip);
+    let pitch = slot.height() + gap;
+    let rows = at as f32 - j as f32;
+    if at >= count {
+        let empty = slot.translate(vec2(0.0, rows * pitch));
+        g.rect_stroke(
+            empty,
+            3.0,
+            Stroke::new(2.0, theme::ORANGE()),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let y = slot.top() + rows * pitch - gap / 2.0;
+        g.hline(slot.x_range(), y, Stroke::new(2.0, theme::ORANGE()));
+        for x in [slot.left(), slot.right()] {
+            g.circle_filled(pos2(x, y), 3.0, theme::ORANGE());
+        }
+    }
+}
+
+/// Once a frame, after every channel strip is drawn (the Mixer's and the Inspector's): while
+/// a plug-in is dragged its slot follows the pointer (with a plus while Option is held: it
+/// would be copied); when the button is let go the drag ends, and what is returned is the
+/// drop to carry out, if it was let go on a slot that takes it. Esc gives the drag up.
+pub fn end_plugin_drag(ctx: &egui::Context, v: &mut MixerView) -> Option<PluginDrop> {
+    let drag = v.plugin_drag.as_mut()?;
+    let (down, esc, copy, pt) = ctx.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.key_pressed(egui::Key::Escape),
+            i.modifiers.alt,
+            i.pointer.interact_pos(),
+        )
+    });
+    if esc {
+        v.plugin_drag = None;
+        return None;
+    }
+    if down {
+        // The rows say where it would land again next frame.
+        drag.target = None;
+        ctx.set_cursor_icon(if copy {
+            egui::CursorIcon::Copy
+        } else {
+            egui::CursorIcon::Grabbing
+        });
+        if let Some(pt) = pt {
+            let mut g = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("plugin drag"),
+            ));
+            g.set_opacity(0.85);
+            let r = Rect::from_min_size(pt + vec2(10.0, 8.0), drag.size);
+            paint_strip_slot(
+                &g,
+                r,
+                SlotKind::Filled,
+                &drag.name,
+                Some(!drag.bypass),
+                Icon::None,
+                drag.bypass,
+                slot_text(r.height()),
+                false,
+            );
+            if copy {
+                let c = r.right_top();
+                g.circle_filled(c, 7.0, theme::ORANGE());
+                let st = Stroke::new(1.5, theme::ON_ACCENT());
+                g.hline(c.x - 3.5..=c.x + 3.5, c.y, st);
+                g.vline(c.x, c.y - 3.5..=c.y + 3.5, st);
+            }
+        }
+        return None;
+    }
+    let drag = v.plugin_drag.take()?;
+    let (strip, at) = drag.target?;
+    Some(PluginDrop {
+        uid: drag.uid,
+        strip,
+        at,
+        copy,
+    })
 }
 
 /// Carries out what the user chose in the menu of plug-in effect `j` of strip `i` (a track or
@@ -2560,8 +2772,19 @@ fn plate_number(key: StripKey) -> String {
     }
 }
 
+/// A click on the channel strip of track `i` in the Mixer, as on a track header: alone,
+/// Command-click to add it or take it out, Shift-click for the strips from the last one clicked
+/// to this one (the strips the filter buttons show). The regions stay as they are.
+fn click_strip(p: &mut Project, tv: &mut TracksView, filters: [bool; 6], i: usize, how: Click) {
+    crate::track_selection::click_tracks(p, tv, i, how, |p, t| {
+        strip_visible(p.tracks[t].kind, &filters)
+    });
+}
+
 /// Draws one channel strip in `strip` and applies its edits to the project.
 /// `ns` keeps widget ids unique when the same strip is shown in two places.
+/// `tv` has the selected tracks: several can be selected, and their faders, Mute and Solo
+/// then move together (`fader_link.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn channel_strip(
     ui: &Ui,
@@ -2570,13 +2793,25 @@ pub fn channel_strip(
     key: StripKey,
     p: &mut Project,
     v: &mut MixerView,
+    tv: &mut TracksView,
     meters: &Meters,
     r: &Rows,
     ns: &'static str,
     name_style: NameStyle,
 ) {
     let d = r.d;
-    let selected = matches!(key, StripKey::Track(i) if i == p.selected_track);
+    let selected =
+        matches!(key, StripKey::Track(i) if crate::track_selection::is_selected(p, tv, i));
+    // In the Mixer a click selects as on a track header; the Inspector shows the track in
+    // focus, which a click leaves as it is.
+    let select = |ui: &Ui, p: &mut Project, tv: &mut TracksView, filters: [bool; 6], i: usize| {
+        if name_style == NameStyle::Coloured {
+            let how = Click::from_mods(ui.input(|x| x.modifiers));
+            click_strip(p, tv, filters, i, how);
+        } else {
+            p.selected_track = i;
+        }
+    };
     let muted = matches!(key, StripKey::Track(i) if p.is_muted(i));
     let inactive = matches!(key, StripKey::Track(i)
         if p.is_muted(i) || crate::tracks_area::silenced_by_solo(p, i));
@@ -2586,7 +2821,7 @@ pub fn channel_strip(
             .interact(strip, id(ns, (key, "strip")), Sense::click())
             .clicked()
         {
-            p.selected_track = i;
+            select(ui, p, tv, v.filters, i);
         }
     }
     let master = key == StripKey::StereoOut;
@@ -2680,7 +2915,13 @@ pub fn channel_strip(
                             .midi_port
                             .clone()
                             .unwrap_or_else(|| tr("No Port").to_string());
-                        format!("{port} · {}", t.midi_channel)
+                        let more = crate::midi_routing::destinations(t).len();
+                        if more > 1 {
+                            // The destinations after the first, as a count.
+                            format!("{port} · {} +{}", t.midi_channel, more - 1)
+                        } else {
+                            format!("{port} · {}", t.midi_channel)
+                        }
                     }
                     _ => String::new(),
                 };
@@ -2722,6 +2963,7 @@ pub fn channel_strip(
                 id(ns, (key, "fx", k)),
                 inactive,
             );
+            plugin_drop_zone(ui, rr, d.pitch - d.sh, p, v, strip_no, k);
         }
         match key {
             // An Aux strip takes its signal from a bus: it has no sends of its own.
@@ -2918,11 +3160,17 @@ pub fn channel_strip(
             StripKey::Track(i) => match send_bus {
                 Some(bus) => set_send_level(&mut p.tracks[i].sends, bus, db),
                 None => {
-                    let delta = db - vol_db;
+                    // The strips that move with this one are taken, with their levels, when
+                    // the fader is caught.
+                    let caught = v.fader_link.as_ref().is_some_and(|l| l.lead() == i);
+                    if moved.started || !caught {
+                        v.fader_link = Some(FaderLink::begin(p, tv, i, vol_db));
+                    }
                     crate::automation::moved(&mut p.tracks[i], AutoTarget::Volume, db);
-                    for j in p.group_mates(i, |g| g.volume) {
-                        let to = p.tracks[j].volume_db + delta;
-                        crate::automation::moved(&mut p.tracks[j], AutoTarget::Volume, to);
+                    for (j, to) in v.fader_link.iter().flat_map(|l| l.levels(db)) {
+                        if let Some(t) = p.tracks.get_mut(j) {
+                            crate::automation::moved(t, AutoTarget::Volume, to);
+                        }
                     }
                 }
             },
@@ -2931,8 +3179,11 @@ pub fn channel_strip(
     }
     if let (true, StripKey::Track(i), None) = (moved.stopped, key, send_bus) {
         let playing = p.playing;
-        for j in std::iter::once(i).chain(p.group_mates(i, |g| g.volume)) {
-            crate::automation::released(&mut p.tracks[j], AutoTarget::Volume, beat, playing);
+        let link = v.fader_link.take().filter(|l| l.lead() == i);
+        for j in std::iter::once(i).chain(link.iter().flat_map(|l| l.mates())) {
+            if let Some(t) = p.tracks.get_mut(j) {
+                crate::automation::released(t, AutoTarget::Volume, beat, playing);
+            }
         }
     }
 
@@ -2944,18 +3195,39 @@ pub fn channel_strip(
         StripKey::Track(i) => {
             // Mute shows its envelope while that plays; a click overrides it.
             let muted = crate::automation::shown_value(&p.tracks[i], AutoTarget::Mute, beat) >= 0.5;
-            let t = &mut p.tracks[i];
+            // Mute and Solo of a selected strip go to every selected strip.
+            let others: Vec<usize> = if selected {
+                crate::track_selection::selected(p, tv)
+            } else {
+                Vec::new()
+            };
             if strip_key(ui, g, m_r, id(ns, (key, "m")), "M", muted, false, d.ms_text) {
-                t.mute = !muted;
+                p.tracks[i].mute = !muted;
+                for &j in others.iter().filter(|&&j| j != i) {
+                    if p.tracks[j].kind == TrackKind::Folder {
+                        p.set_folder_flags(j, Some(!muted), None);
+                    } else {
+                        p.set_mute(j, !muted);
+                    }
+                }
             }
+            let t = &mut p.tracks[i];
             crate::automation_ui::led(
                 g,
                 pos2(m_r.right() - 7.0, m_r.top() + 6.0),
                 &t.auto,
                 AutoTarget::Mute,
             );
-            if strip_key(ui, g, s_r, id(ns, (key, "s")), "S", t.solo, true, d.ms_text) {
-                t.solo = !t.solo;
+            let solo = t.solo;
+            if strip_key(ui, g, s_r, id(ns, (key, "s")), "S", solo, true, d.ms_text) {
+                t.solo = !solo;
+                for &j in others.iter().filter(|&&j| j != i) {
+                    if p.tracks[j].kind == TrackKind::Folder {
+                        p.set_folder_flags(j, None, Some(!solo));
+                    } else {
+                        p.set_solo(j, !solo);
+                    }
+                }
             }
         }
         // Stereo Out has no mute and no bounce button (Bounce is not built).
@@ -2968,7 +3240,7 @@ pub fn channel_strip(
     if let StripKey::Track(i) = key {
         let resp = ui.interact(name_r, id(ns, (key, "name")), Sense::click());
         if resp.clicked() {
-            p.selected_track = i;
+            select(ui, p, tv, v.filters, i);
         }
         let rename_key = id(ns, (key, "rename"));
         if let Some(new) = crate::widgets::rename_field(ui, &resp, name_r, rename_key, &name, font)
@@ -3933,7 +4205,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
     dx += dy;
     let lay = Layout::new(area, p, &s.mixer);
     toolbar(ui, p, s, lay.bar);
-    let v = &mut s.mixer;
+    let (v, tv) = (&mut s.mixer, &mut s.tracks);
     let d = lay.rows.d;
 
     let g = ui.painter_at(lay.body);
@@ -4035,6 +4307,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
             *key,
             p,
             v,
+            tv,
             meters,
             r,
             "mixer",
@@ -4051,6 +4324,7 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState, meters: &Meters) {
             StripKey::StereoOut,
             p,
             v,
+            tv,
             meters,
             r,
             "mixer",
@@ -4247,6 +4521,188 @@ mod tests {
         );
         assert!(p.tracks[0].volume_db < moved);
         assert_eq!(p.tracks[second].volume_db, before);
+    }
+
+    /// Five instrument strips at 0, -10, -50, +4 and -20 dB.
+    fn five_strips() -> Project {
+        let mut p = Project::empty();
+        while p.tracks.len() < 5 {
+            p.add_track(TrackKind::Instrument);
+        }
+        for (t, db) in p.tracks.iter_mut().zip([0.0, -10.0, -50.0, 4.0, -20.0]) {
+            t.volume_db = db;
+        }
+        p.selected_track = 0;
+        p
+    }
+
+    /// The geometry of strip `n` of the mixer.
+    fn geo_of(p: &Project, n: usize) -> StripGeo {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 700.0));
+        let lay = Layout::new(area, p, &MixerView::default());
+        let rects = lay.strip_rects(0.0);
+        assert!(area.contains_rect(rects[n]), "strip {n} is on screen");
+        strip_geo(rects[n], &lay.rows)
+    }
+
+    /// Where the fader cap of strip `n` sits at `db`.
+    fn cap_of(p: &Project, n: usize, db: f32) -> egui::Pos2 {
+        let geo = geo_of(p, n);
+        pos2(geo.fcx, geo.top + (1.0 - db_to_frac(db)) * geo.len)
+    }
+
+    /// A click on the name plate of strip `n` with `mods` held.
+    fn click_name(
+        h: &mut crate::ui_test::Harness,
+        p: &mut Project,
+        s: &mut UiState,
+        n: usize,
+        mods: egui::Modifiers,
+    ) {
+        let at = geo_of(p, n).name.center();
+        h.modifiers = mods;
+        h.click(at, |ui| show(ui, p, s, &Meters::default()));
+        h.modifiers = egui::Modifiers::NONE;
+        h.time_passes(1.0);
+        run(h, p, s, 1);
+    }
+
+    fn levels(p: &Project) -> Vec<f32> {
+        p.tracks.iter().map(|t| t.volume_db).collect()
+    }
+
+    #[test]
+    fn strips_are_selected_alone_with_command_and_with_shift_as_track_headers_are() {
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = five_strips();
+        run(&mut h, &mut p, &mut s, 2);
+        let sel = |p: &Project, s: &UiState| crate::track_selection::selected(p, &s.tracks);
+        click_name(&mut h, &mut p, &mut s, 1, egui::Modifiers::NONE);
+        assert_eq!(sel(&p, &s), [1]);
+        // Command-click adds a strip, and takes it out again.
+        click_name(&mut h, &mut p, &mut s, 3, egui::Modifiers::COMMAND);
+        assert_eq!(sel(&p, &s), [1, 3]);
+        assert_eq!(p.selected_track, 3);
+        click_name(&mut h, &mut p, &mut s, 3, egui::Modifiers::COMMAND);
+        assert_eq!(sel(&p, &s), [1]);
+        // Shift-click: the strips from the last one clicked to this one.
+        click_name(&mut h, &mut p, &mut s, 4, egui::Modifiers::SHIFT);
+        assert_eq!(sel(&p, &s), [1, 2, 3, 4]);
+        // A strip the filter buttons hide is not taken into a range.
+        p.tracks[2].kind = TrackKind::Aux;
+        s.mixer.filters[2] = false;
+        run(&mut h, &mut p, &mut s, 2);
+        // Strip 0 is track 0, strip 2 is now track 3.
+        click_name(&mut h, &mut p, &mut s, 0, egui::Modifiers::NONE);
+        click_name(&mut h, &mut p, &mut s, 2, egui::Modifiers::SHIFT);
+        assert_eq!(sel(&p, &s), [0, 1, 3]);
+        // A plain click selects one strip again; the click on the strip's face does the same.
+        click_name(&mut h, &mut p, &mut s, 1, egui::Modifiers::NONE);
+        assert_eq!(sel(&p, &s), [1]);
+        // No region was selected by any of it.
+        assert!(s.tracks.selection().is_empty());
+    }
+
+    #[test]
+    fn the_fader_of_a_selected_strip_moves_every_selected_strip_and_is_one_undo_step() {
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = five_strips();
+        run(&mut h, &mut p, &mut s, 2);
+        // Strips 0, 2 and 3 are selected; 1 and 4 are not.
+        click_name(&mut h, &mut p, &mut s, 0, egui::Modifiers::NONE);
+        click_name(&mut h, &mut p, &mut s, 2, egui::Modifiers::COMMAND);
+        click_name(&mut h, &mut p, &mut s, 3, egui::Modifiers::COMMAND);
+        let mut history = crate::undo::History::new(&p);
+        let before = levels(&p);
+        // Strip 0's fader down: 2 and 3 go down by the same decibels.
+        let cap = cap_of(&p, 0, 0.0);
+        h.drag(
+            &[cap, cap + vec2(0.0, 15.0), cap + vec2(0.0, 40.0)],
+            PointerButton::Primary,
+            |ui| show(ui, &mut p, &mut s, &Meters::default()),
+        );
+        let now = levels(&p);
+        let off = now[0];
+        assert!(off < -1.0, "{off}");
+        assert!((now[2] - (-50.0 + off).max(-60.0)).abs() < 0.01, "{now:?}");
+        assert!((now[3] - (4.0 + off)).abs() < 0.01, "{now:?}");
+        assert_eq!((now[1], now[4]), (-10.0, -20.0), "not selected");
+        assert_eq!(s.mixer.fader_link, None, "the gesture is over");
+        assert_eq!(
+            crate::track_selection::selected(&p, &s.tracks),
+            [0, 2, 3],
+            "a fader does not change the selection"
+        );
+        // One Undo step brings every fader back.
+        assert!(history.record(&p));
+        assert!(history.undo(&mut p));
+        assert_eq!(levels(&p), before);
+        assert!(!history.can_undo());
+        // Right down and up again in one drag: the strip that reached the bottom of its scale
+        // is back at its distance from the others.
+        let cap = cap_of(&p, 0, 0.0);
+        let low = cap_of(&p, 0, -40.0);
+        let end = cap_of(&p, 0, -3.0);
+        h.drag(&[cap, low, low, end, end], PointerButton::Primary, |ui| {
+            show(ui, &mut p, &mut s, &Meters::default())
+        });
+        let now = levels(&p);
+        let off = now[0];
+        assert!(off < -0.5 && off > -10.0, "{off}");
+        assert!((now[2] - (-50.0 + off)).abs() < 0.01, "{now:?}");
+        assert!((now[3] - (4.0 + off)).abs() < 0.01, "{now:?}");
+        // The fader of a strip that is not selected moves alone.
+        let before = levels(&p);
+        let cap = cap_of(&p, 1, -10.0);
+        h.drag(
+            &[cap, cap - vec2(0.0, 10.0), cap - vec2(0.0, 25.0)],
+            PointerButton::Primary,
+            |ui| show(ui, &mut p, &mut s, &Meters::default()),
+        );
+        let now = levels(&p);
+        assert!(now[1] > -9.5, "{now:?}");
+        for i in [0, 2, 3, 4] {
+            assert_eq!(now[i], before[i], "strip {i}");
+        }
+    }
+
+    #[test]
+    fn mute_and_solo_of_a_selected_strip_go_to_every_selected_strip() {
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        let mut p = five_strips();
+        run(&mut h, &mut p, &mut s, 2);
+        click_name(&mut h, &mut p, &mut s, 1, egui::Modifiers::NONE);
+        click_name(&mut h, &mut p, &mut s, 3, egui::Modifiers::SHIFT);
+        let key = |p: &Project, n: usize, solo: bool| {
+            let geo = geo_of(p, n);
+            let x = if solo {
+                geo.ms.right() - 6.0
+            } else {
+                geo.ms.left() + 6.0
+            };
+            pos2(x, geo.ms.center().y)
+        };
+        let mutes = |p: &Project| p.tracks.iter().map(|t| t.mute).collect::<Vec<_>>();
+        let solos = |p: &Project| p.tracks.iter().map(|t| t.solo).collect::<Vec<_>>();
+        let at = key(&p, 2, false);
+        h.click(at, |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert_eq!(mutes(&p), [false, true, true, true, false]);
+        h.time_passes(1.0);
+        h.click(at, |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert!(mutes(&p).iter().all(|m| !m));
+        h.time_passes(1.0);
+        let at = key(&p, 3, true);
+        h.click(at, |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert_eq!(solos(&p), [false, true, true, true, false]);
+        // A strip that is not selected changes alone, and the selection stays.
+        h.time_passes(1.0);
+        let at = key(&p, 0, false);
+        h.click(at, |ui| show(ui, &mut p, &mut s, &Meters::default()));
+        assert_eq!(mutes(&p), [true, false, false, false, false]);
+        assert_eq!(crate::track_selection::selected(&p, &s.tracks), [1, 2, 3]);
     }
 
     /// The Audio FX menu offers Pro Wave's own effects with the plug-ins, and leaves out Pro
@@ -4484,6 +4940,97 @@ mod tests {
         for _ in 0..3 {
             h.frame(vec![], |ui| show(ui, &mut p, &mut s, &Meters::default()));
         }
+    }
+
+    /// Where Audio FX row `k` of strip `strip` is in a mixer 1400 by 700 points.
+    fn fx_row(p: &Project, strip: usize, k: usize) -> Rect {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 700.0));
+        let lay = Layout::new(area, p, &MixerView::default());
+        let geo = strip_geo(lay.strip_rects(0.0)[strip], &lay.rows);
+        let d = lay.rows.d;
+        Rect::from_min_size(
+            pos2(geo.x, lay.rows.fx + k as f32 * d.pitch),
+            vec2(geo.iw, d.sh),
+        )
+    }
+
+    /// Drags from `from` to `to` in the mixer, and carries out the drop as the app does.
+    fn drag_plugin(
+        h: &mut crate::ui_test::Harness,
+        p: &mut Project,
+        s: &mut UiState,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
+        let mid = from + (to - from) * 0.5;
+        h.drag(&[from, mid, to, to], PointerButton::Primary, |ui| {
+            show(ui, p, s, &Meters::default());
+            if let Some(d) = end_plugin_drag(ui.ctx(), &mut s.mixer) {
+                crate::plugin_move::place_effect(p, d.uid, d.strip, d.at, d.copy)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+        });
+    }
+
+    #[test]
+    fn a_plugin_dragged_to_another_slot_moves_there_and_with_option_is_copied() {
+        use crate::plugins::PluginSlot;
+        let mut p = Project::empty();
+        p.tracks[0].inserts.clear();
+        p.add_track(TrackKind::Audio);
+        p.tracks[0].au_effects = vec![
+            PluginSlot::new("fake:fx", "A"),
+            PluginSlot::new("fake:fx", "B"),
+        ];
+        p.tracks[1].au_effects = vec![PluginSlot::new("fake:fx", "C")];
+        let names = |p: &Project, i: usize| {
+            let fx = p.tracks[i].au_effects.iter();
+            fx.map(|s| s.name.clone()).collect::<Vec<_>>().join("")
+        };
+        let (a, b) = (p.tracks[0].au_effects[0].uid, p.tracks[0].au_effects[1].uid);
+        let mut h = crate::ui_test::Harness::new(1400.0, 700.0);
+        let mut s = UiState::new();
+        run(&mut h, &mut p, &mut s, 3);
+        let quarter = vec2(0.0, fx_row(&p, 0, 0).height() / 4.0);
+
+        // A, let go on the upper half of C on the other strip: it goes in front of C.
+        let (from, to) = (fx_row(&p, 0, 0).center(), fx_row(&p, 1, 0).center());
+        drag_plugin(&mut h, &mut p, &mut s, from, to - quarter);
+        assert_eq!((names(&p, 0), names(&p, 1)), ("B".into(), "AC".into()));
+        assert_eq!(p.tracks[1].au_effects[0].uid, a, "moved, not made anew");
+        assert!(s.mixer.plugin_drag.is_none(), "the drag is over");
+
+        // B with Option held, let go on the other strip's empty slot: a copy after the last.
+        h.modifiers.alt = true;
+        let (from, to) = (fx_row(&p, 0, 0).center(), fx_row(&p, 1, 2).center());
+        drag_plugin(&mut h, &mut p, &mut s, from, to);
+        h.modifiers.alt = false;
+        assert_eq!((names(&p, 0), names(&p, 1)), ("B".into(), "ACB".into()));
+        assert_eq!(p.tracks[0].au_effects[0].uid, b, "the original stays");
+        assert_ne!(p.tracks[1].au_effects[2].uid, b, "the copy is another");
+
+        // A, let go on the lower half of C on its own strip: it goes after C.
+        let (from, to) = (fx_row(&p, 1, 0).center(), fx_row(&p, 1, 1).center());
+        drag_plugin(&mut h, &mut p, &mut s, from, to + quarter);
+        assert_eq!(names(&p, 1), "CAB");
+
+        // Let go on itself, or outside every slot: nothing moves.
+        let from = fx_row(&p, 1, 0).center();
+        drag_plugin(
+            &mut h,
+            &mut p,
+            &mut s,
+            from,
+            from + quarter + vec2(12.0, 0.0),
+        );
+        drag_plugin(&mut h, &mut p, &mut s, from, pos2(700.0, 690.0));
+        assert_eq!((names(&p, 0), names(&p, 1)), ("B".into(), "CAB".into()));
+        assert!(s.mixer.plugin_drag.is_none());
+
+        // Under the empty slot of a strip: after the last, as on the empty slot.
+        let to = fx_row(&p, 0, 3).center();
+        drag_plugin(&mut h, &mut p, &mut s, from, to);
+        assert_eq!((names(&p, 0), names(&p, 1)), ("BC".into(), "AB".into()));
     }
 
     #[test]

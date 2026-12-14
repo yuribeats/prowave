@@ -1,0 +1,25 @@
+  <!-- Pro Wave projects (.prowave, a zip) open in the app from the Finder, `open` and the Dock.
+       Inserted into the app's Info.plist by every script that writes one (dist/macos/release.sh,
+       .github/workflows/release.yml, the install script). -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Pro Wave Project</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Owner</string>
+      <key>LSItemContentTypes</key><array><string>com.yuribeats.prowave.project</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>prowave</string></array>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.yuribeats.prowave.project</string>
+      <key>UTTypeDescription</key><string>Pro Wave Project</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>prowave</string></array>
+      </dict>
+    </dict>
+  </array>

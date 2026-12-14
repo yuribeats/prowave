@@ -332,6 +332,8 @@ pub(crate) fn repeat(
         }
     }
     crate::automation_ui::follow_drops(p, auto, &drops, false);
+    // The copies win over the MIDI regions they land on (`midi_overlap.rs`).
+    let (_, made) = p.settle_midi_placed(&made);
     v.select_many(&made);
     p.song_rev += 1;
     true
@@ -1106,13 +1108,15 @@ mod tests {
         app_frame(h, p, s, vec![]);
         assert!(s.track_dialog.is_none(), "the window closes");
         let starts: Vec<f32> = p.tracks[0].regions.iter().map(|r| r.start_bar).collect();
+        // "B" (bars 5-6) lay under the first two copies, which win: it is gone
+        // (`midi_overlap.rs`).
         assert_eq!(
             starts,
-            vec![2.0, 5.0, 4.0, 6.0, 8.0],
+            vec![2.0, 4.0, 6.0, 8.0],
             "three copies, one after the other"
         );
         assert_eq!(p.tracks[0].regions[0].params.loop_beats, 0.0);
-        assert_eq!(s.tracks.selection(), vec![(0, 2), (0, 3), (0, 4)]);
+        assert_eq!(s.tracks.selection(), vec![(0, 1), (0, 2), (0, 3)]);
         assert!(history.record(p));
         assert!(history.undo(p));
         assert_eq!(p.tracks[0].regions.len(), 2);
@@ -1128,33 +1132,46 @@ mod tests {
 
     #[test]
     fn a_repeated_looped_region_lands_after_its_loop_and_the_grid_adjustments_round_up() {
-        let (mut p, _, _) = rig();
         let auto = AutoView::default();
         let mut v = TracksView::default();
-        // "A" (beats 4-12) loops for six beats, to 18: the copy starts at 18 (bar 5.5).
-        p.tracks[0].regions[0].params.loop_beats = 6.0;
+        // "A" (beats 4-12) alone on its track, looped for `beats` quarter notes.
+        let looped = |beats: f32| {
+            let (mut p, _, _) = rig();
+            p.tracks[0].regions.truncate(1);
+            p.tracks[0].regions[0].params.loop_beats = beats;
+            p
+        };
+        // Looped for six beats, to 18: the copy starts at 18 (bar 5.5).
+        let mut p = looped(6.0);
         v.select_only(0, 0);
         assert!(repeat(&mut p, &mut v, &auto, 1, RepeatAdjust::Auto));
-        assert_eq!(p.tracks[0].regions[2].start_bar, 5.5);
+        assert_eq!(p.tracks[0].regions[1].start_bar, 5.5);
+        assert_eq!(p.tracks[0].regions[0].params.loop_beats, 6.0);
         // Bar: rounded up to whole bars (14 beats -> 4 bars): bar 6.
+        let mut p = looped(6.0);
         v.select_only(0, 0);
         repeat(&mut p, &mut v, &auto, 1, RepeatAdjust::Bar);
-        assert_eq!(p.tracks[0].regions[3].start_bar, 6.0);
+        assert_eq!(p.tracks[0].regions[1].start_bar, 6.0);
         // Beat and Division: 14 beats is already whole.
-        p.tracks[0].regions[0].params.loop_beats = 5.9;
+        let mut p = looped(5.9);
         v.select_only(0, 0);
         repeat(&mut p, &mut v, &auto, 1, RepeatAdjust::Beat);
-        assert_eq!(p.tracks[0].regions[4].start_bar, 5.5);
+        assert_eq!(p.tracks[0].regions[1].start_bar, 5.5);
+        let mut p = looped(5.9);
         v.select_only(0, 0);
         repeat(&mut p, &mut v, &auto, 2, RepeatAdjust::Division);
-        assert_eq!(p.tracks[0].regions[5].start_bar, 5.5);
-        assert_eq!(p.tracks[0].regions[6].start_bar, 9.0);
-        // Regions on two tracks keep their distance.
+        assert_eq!(p.tracks[0].regions[1].start_bar, 5.5);
+        assert_eq!(p.tracks[0].regions[2].start_bar, 9.0);
+        crate::midi_overlap::assert_settled(&p);
+        // Regions on two tracks keep their distance. The copy of "A" lands on "B" (bars
+        // 5-6), which gives way to it (`midi_overlap.rs`).
         let (mut p, _, _) = rig();
         v.select_many(&[(0, 0), (1, 0)]);
         repeat(&mut p, &mut v, &auto, 1, RepeatAdjust::Auto);
-        assert_eq!(p.tracks[0].regions[2].start_bar, 5.0);
+        assert_eq!(p.tracks[0].regions.len(), 2);
+        assert_eq!(p.tracks[0].regions[1].start_bar, 5.0);
         assert_eq!(p.tracks[1].regions[2].start_bar, 6.0);
+        assert_eq!(v.selection(), vec![(0, 1), (1, 2)]);
         assert_eq!(parse_copies("0"), None);
         assert_eq!(parse_copies("12"), Some(12));
         assert_eq!(parse_copies("x"), None);

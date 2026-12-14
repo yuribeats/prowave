@@ -367,6 +367,71 @@ fn assign(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     ok(rack_json(cx, ti))
 }
 
+/// The other kits' samples of one drum class: what a channel's Other Kits menu lists.
+fn samples_of_class(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
+    ready(cx);
+    let track = rack_of(cx, params)?;
+    let state = track.and_then(|ti| channel_rack::rack_state(&cx.app.project, ti));
+    let class = match (params.str("class"), params.i64("channel")) {
+        (Some(id), _) => crate::kit_classify::DrumClass::from_id(id)
+            .ok_or_else(|| RpcError::invalid("class", "not a drum class: see kits.get"))?,
+        (None, Some(n)) => {
+            let ch = state
+                .as_ref()
+                .and_then(|st| st.channels.get(n.max(1) as usize - 1));
+            match ch {
+                Some(ch) => ch.class,
+                None => {
+                    return Err(RpcError::not_found(format!(
+                        "there is no channel {n} in a Channel Rack here"
+                    )))
+                }
+            }
+        }
+        (None, None) => return Err(RpcError::invalid(
+            "class",
+            "`class` (a drum class) or `channel` (a channel of the rack, for its class) is needed",
+        )),
+    };
+    let v = &mut cx.app.ui.kits;
+    // The kit list is read on another thread when the library starts: here it is waited for.
+    if v.list.is_none() && !v.settings.kit_list.is_empty() {
+        v.read_list_now();
+    }
+    let current = state.as_ref().and_then(channel_rack::kit_folder);
+    let (found, from_list) = v.class_kits_now(class, current.as_deref());
+    let offset = params.i64("offset").unwrap_or(0).max(0) as usize;
+    let limit = params.i64("limit").unwrap_or(50).clamp(1, 400) as usize;
+    let kits: Vec<Value> = found
+        .kits
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|k| {
+            let samples: Vec<Value> = k
+                .samples
+                .iter()
+                .map(|(name, file)| json!({ "name": name, "file": file }))
+                .collect();
+            json!({
+                "path": k.path,
+                "source": k.source,
+                "name": k.name,
+                "rank": k.rank,
+                "samples": samples,
+            })
+        })
+        .collect();
+    ok(json!({
+        "class": class.id(),
+        "from": if from_list { "kit_list" } else { "library" },
+        "total": found.kits.len(),
+        "offset": offset,
+        "unread": found.unread,
+        "kits": kits,
+    }))
+}
+
 /// Peak, RMS and, for each source and where it starts in `out`, how alike the first
 /// `window` seconds are (correlation of the left channels, -1 to 1).
 fn compare(out: &[f32], rate: u32, sources: &[(std::path::PathBuf, f64)], window: f64) -> Value {
@@ -582,6 +647,15 @@ pub fn methods() -> Vec<Method> {
                 track(),
             ],
             rack_result, assign).changes(),
+        m("kits.samples_of_class", "The other kits' samples of one drum class, a kit at a time: what the Other Kits menu of a Channel Rack's channel lists, for swapping one drum (give a file of it to kits.assign with the channel: the channel's class, level, pan, mute, solo and hits stay). The kits: those in the same folder as the rack's kit when they are at most 24, then the kit list's kits in rank order when it is active, else the favourites, the kits BEST.md ranks and every other kit; never the rack's own kit, and at most 400. Read from the kept listings: a kit whose files are not read yet is passed over (unread counts them; kits.status tells when the listing is done).",
+            vec![
+                p("class", Ty::Str, "the drum class (kick, snare, clap, closed_hat, open_hat, rim, tom_low, tom_mid, tom_high, perc, shaker, crash, ride, 808, fx, loop, other); left out: the class of `channel`"),
+                p("channel", Ty::Int, "a channel of the rack, from 1: its class is the one looked for").range(1.0, 64.0),
+                track(),
+                p("limit", Ty::Int, "most kits to return (default 50)").range(1.0, 400.0),
+                p("offset", Ty::Int, "kits to skip (default 0)").range(0.0, 10_000_000.0),
+            ],
+            "{class, from (kit_list or library), total (kits that have samples of the class), offset, unread, kits: [{path, source, name, rank (in the kit list, or null), samples: [{name, file}]}]}", samples_of_class),
         m("kits.audition", "Plays one sample, or a kit's kick, snare and hat, on the audition voice as the Kit Browser does. With capture, nothing is played aloud: the audition voice's output is written to that WAV file instead and compared with the files played.",
             vec![
                 p("file", Ty::Str, "one audio file"),

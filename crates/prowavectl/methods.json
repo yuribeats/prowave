@@ -136,6 +136,58 @@
     },
     {
       "changes_project": false,
+      "group": "debug",
+      "name": "debug.log",
+      "params": [
+        {
+          "description": "how many events (default 200)",
+          "max": 5000.0,
+          "min": 1.0,
+          "name": "lines",
+          "required": false,
+          "type": "integer"
+        },
+        {
+          "description": "only events about this part of the app",
+          "name": "area",
+          "required": false,
+          "type": "string",
+          "values": [
+            "app",
+            "audio",
+            "midi",
+            "plugin",
+            "project",
+            "bounce",
+            "record",
+            "control"
+          ]
+        },
+        {
+          "description": "only events at this level or above (default info: all)",
+          "name": "level",
+          "required": false,
+          "type": "string",
+          "values": [
+            "info",
+            "warn",
+            "error"
+          ]
+        }
+      ],
+      "result": "{file (the log's path, null when the app writes none), count, lines: [\"2026-11-27 14:03:05.123 INFO  audio   message\"]}; an event of several lines (a panic's backtrace) is one string",
+      "summary": "The last events of the app's debug log (what the app did and when: devices, MIDI ports, plug-ins, project files, bounces, recordings, control calls), oldest first."
+    },
+    {
+      "changes_project": false,
+      "group": "debug",
+      "name": "debug.info",
+      "params": [],
+      "result": "{app: {name, version, commit, os, pid, log}, audio: {device, output_uid, input_uid, sample_rate, buffer_frames, mode, overloads} or null without an engine, midi: {inputs_open, outputs}, plugins: {audio_units, vst3, instruments, quarantined, running}, project: {name, path, tracks, unsaved_changes}}",
+      "summary": "The facts Help > Copy Diagnostics gathers: the version, the system, the audio device and its settings, the MIDI ports, the plug-in counts and the project's file."
+    },
+    {
+      "changes_project": false,
       "group": "state",
       "name": "state.get",
       "params": [
@@ -851,7 +903,7 @@
           "type": "integer"
         }
       ],
-      "result": "{id, number, order: [ids]}; the app has no gesture for this, so it is done here with the project's own renumbering; folder and VCA tracks cannot be moved",
+      "result": "{id, number, order: [ids]}; the same as dragging the track's header up or down in the Tracks area; folder and VCA tracks cannot be moved, and no track can while the project has track stacks",
       "summary": "Puts a track at another place in the list."
     },
     {
@@ -1171,6 +1223,76 @@
       "summary": "Moves an effect up or down among the strip's effects of its kind."
     },
     {
+      "changes_project": true,
+      "group": "plugin",
+      "name": "plugin.move",
+      "params": [
+        {
+          "description": "the channel strip: a track's id, name or number, or \"master\" for the Stereo Out",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        },
+        {
+          "description": "an effect of the strip: \"insert:1\" (a built-in effect by its slot, from 1), \"plugin:<uid>\" (as state.get gives it) or its name",
+          "name": "effect",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "the strip it goes to: a track's id, name or number, or \"master\" (default: its own strip)",
+          "name": "to",
+          "required": false,
+          "type": "any"
+        },
+        {
+          "description": "the place among that strip's plug-ins, as they are now, that it goes in front of, from 1 (default: after the last)",
+          "max": 255.0,
+          "min": 1.0,
+          "name": "at",
+          "required": false,
+          "type": "integer"
+        }
+      ],
+      "result": "{track, effect, effects, from, from_effects, changed}; track is the strip it is on now, changed is false when it was put where it already was; a VCA or folder track takes no effects",
+      "summary": "Moves a plug-in effect to another Audio FX slot, on its own strip or on another one, as dragging it in the Mixer does. It arrives with its settings as they are now (read from the running plug-in), its Bypass state, its automation and its side-chain source (none when the strip it lands on is that source or the Stereo Out). Its instance is closed and opened again on the strip it lands on, and keeps its uid."
+    },
+    {
+      "changes_project": true,
+      "group": "plugin",
+      "name": "plugin.copy",
+      "params": [
+        {
+          "description": "the channel strip: a track's id, name or number, or \"master\" for the Stereo Out",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        },
+        {
+          "description": "an effect of the strip: \"insert:1\" (a built-in effect by its slot, from 1), \"plugin:<uid>\" (as state.get gives it) or its name",
+          "name": "effect",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "the strip the copy goes to: a track's id, name or number, or \"master\" (default: the original's strip)",
+          "name": "to",
+          "required": false,
+          "type": "any"
+        },
+        {
+          "description": "the place among that strip's plug-ins, as they are now, that the copy goes in front of, from 1 (default: after the last)",
+          "max": 255.0,
+          "min": 1.0,
+          "name": "at",
+          "required": false,
+          "type": "integer"
+        }
+      ],
+      "result": "{track, effect, effects, from, from_effects, changed}; effect is the copy",
+      "summary": "Puts a copy of a plug-in effect in another Audio FX slot, on its own strip or on another one, as Option-dragging it in the Mixer does. The copy is a new instance with a new uid and the original's settings as they are now, its Bypass state and its side-chain source (none when the strip it lands on is that source or the Stereo Out); it has no automation. The original stays as it is."
+    },
+    {
       "changes_project": false,
       "group": "plugin",
       "name": "plugin.params",
@@ -1367,6 +1489,33 @@
       ],
       "result": "{plugin|effect, open}",
       "summary": "Opens or closes the window of an instrument or effect."
+    },
+    {
+      "changes_project": true,
+      "group": "plugin",
+      "name": "plugin.sidechain",
+      "params": [
+        {
+          "description": "the channel strip: a track's id, name or number, or \"master\" for the Stereo Out",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        },
+        {
+          "description": "an effect of the strip: \"insert:1\" (a built-in effect by its slot, from 1), \"plugin:<uid>\" (as state.get gives it) or its name",
+          "name": "effect",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "the track to take the sound of (its id, name or number), after its effects and before its fader; \"off\" for no side chain",
+          "name": "source",
+          "required": false,
+          "type": "any"
+        }
+      ],
+      "result": "{plugin, has_input, source, source_name, sources: [ids]}; has_input is whether the running plug-in has a side-chain input (an Audio Unit effect on a track); a source set while it is bypassed is kept and feeds it when it runs",
+      "summary": "The Side Chain menu of an effect's window: the track whose sound feeds the effect's side-chain input (a compressor on the bass that ducks to the kick). Without `source` it is read."
     },
     {
       "changes_project": false,
@@ -1792,6 +1941,85 @@
     },
     {
       "changes_project": false,
+      "group": "midi",
+      "name": "midi.inputs",
+      "params": [],
+      "result": "{inputs: [{name, connected, open: Pro Wave is listening to it, tracks: the tracks whose input names it}], project_input: the port All means while it is set (Project Settings > MIDI), or null}; a port a track names that is not connected is listed with connected false",
+      "summary": "The MIDI input ports of this computer. Pro Wave listens to all of them at once (not the system's Through port, and not the port MIDI Time Code comes from); a track hears the ones its MIDI input lets through."
+    },
+    {
+      "changes_project": false,
+      "group": "midi",
+      "name": "midi.outputs",
+      "params": [],
+      "result": "{outputs: [{name, connected, tracks: the tracks that send to it}]}",
+      "summary": "The MIDI output ports of this computer, and the ports External MIDI tracks send to."
+    },
+    {
+      "changes_project": false,
+      "group": "track",
+      "name": "track.midi",
+      "params": [
+        {
+          "description": "the track: its id (\"t3\"), its name, or its number in the list (from 1)",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        }
+      ],
+      "result": "{track, input: {port: a device's name or null for All, channel: 1-16 or 0 for All, connected}, outputs?: [{port, channel}] the first one first}",
+      "summary": "The MIDI routing of an instrument or External MIDI track: the input it listens to and, for an External MIDI track, where its notes go."
+    },
+    {
+      "changes_project": true,
+      "group": "track",
+      "name": "track.set_midi_input",
+      "params": [
+        {
+          "description": "the track: its id (\"t3\"), its name, or its number in the list (from 1)",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        },
+        {
+          "description": "the input port's name as midi.inputs gives it; \"all\" for All",
+          "name": "port",
+          "required": false,
+          "type": "any"
+        },
+        {
+          "description": "the channel listened to, 1 to 16; 0 or \"all\" for every channel",
+          "name": "channel",
+          "required": false,
+          "type": "any"
+        }
+      ],
+      "result": "the routing, as track.midi gives it",
+      "summary": "Sets the MIDI input of an instrument or External MIDI track. A track that names a port hears that device whether or not it is selected, and what it takes does not also go to the selected track; a track on All hears what no other track takes while it is selected or record-enabled. The port is kept by name: one that is not connected is heard again when it is plugged in. Only what is named changes."
+    },
+    {
+      "changes_project": true,
+      "group": "track",
+      "name": "track.set_midi_outputs",
+      "params": [
+        {
+          "description": "the track: its id (\"t3\"), its name, or its number in the list (from 1)",
+          "name": "track",
+          "required": true,
+          "type": "any"
+        },
+        {
+          "description": "the destinations as [{port: an output port's name as midi.outputs gives it, channel: 1 to 16 (default 1)}], 8 at most; [] sends nowhere",
+          "name": "outputs",
+          "required": true,
+          "type": "array"
+        }
+      ],
+      "result": "the routing, as track.midi gives it",
+      "summary": "Sets every destination of an External MIDI track at once: the first is the track's MIDI Out Port and Channel, the others follow it. Notes, controllers, pitch bend and pressure go to each; the same port and channel twice counts once."
+    },
+    {
+      "changes_project": false,
       "group": "kits",
       "name": "kits.status",
       "params": [],
@@ -1969,6 +2197,51 @@
       ],
       "result": "{track, kit, channels: [{channel, name, path, class}]}",
       "summary": "Puts one audio file on one channel of a Channel Rack (empty channels are added up to it)."
+    },
+    {
+      "changes_project": false,
+      "group": "kits",
+      "name": "kits.samples_of_class",
+      "params": [
+        {
+          "description": "the drum class (kick, snare, clap, closed_hat, open_hat, rim, tom_low, tom_mid, tom_high, perc, shaker, crash, ride, 808, fx, loop, other); left out: the class of `channel`",
+          "name": "class",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "a channel of the rack, from 1: its class is the one looked for",
+          "max": 64.0,
+          "min": 1.0,
+          "name": "channel",
+          "required": false,
+          "type": "integer"
+        },
+        {
+          "description": "the rack's track: its id (\"t3\"), its name, or its number in the list (from 1); left out: the selected track when it plays the Channel Rack, else a new Channel Rack track",
+          "name": "track",
+          "required": false,
+          "type": "any"
+        },
+        {
+          "description": "most kits to return (default 50)",
+          "max": 400.0,
+          "min": 1.0,
+          "name": "limit",
+          "required": false,
+          "type": "integer"
+        },
+        {
+          "description": "kits to skip (default 0)",
+          "max": 10000000.0,
+          "min": 0.0,
+          "name": "offset",
+          "required": false,
+          "type": "integer"
+        }
+      ],
+      "result": "{class, from (kit_list or library), total (kits that have samples of the class), offset, unread, kits: [{path, source, name, rank (in the kit list, or null), samples: [{name, file}]}]}",
+      "summary": "The other kits' samples of one drum class, a kit at a time: what the Other Kits menu of a Channel Rack's channel lists, for swapping one drum (give a file of it to kits.assign with the channel: the channel's class, level, pan, mute, solo and hits stay). The kits: those in the same folder as the rack's kit when they are at most 24, then the kit list's kits in rank order when it is active, else the favourites, the kits BEST.md ranks and every other kit; never the rack's own kit, and at most 400. Read from the kept listings: a kit whose files are not read yet is passed over (unread counts them; kits.status tells when the listing is done)."
     },
     {
       "changes_project": false,
@@ -2846,8 +3119,8 @@
           "type": "boolean"
         }
       ],
-      "result": "the new region as region.get gives it, without its notes",
-      "summary": "Makes a MIDI region on a track, empty or with notes."
+      "result": "the new region as region.get gives it, without its notes, with overlaps: overlaps lists what was done to the MIDI regions it landed on: [{what: trimmed|split|removed|merged|moved|loop_cut, name, track, was: {start_beat, end_beat, start_bar, end_bar}, notes_removed, regions: [their ids now]}]",
+      "summary": "Makes a MIDI region on a track, empty or with notes. No MIDI region lies on another: the new one wins, and a MIDI region under it is shortened, cut in two or removed (a take folder, Pattern or Drummer region is not cut: the new region goes to the next free place after it)."
     },
     {
       "changes_project": true,
@@ -2873,7 +3146,7 @@
           "type": "boolean"
         }
       ],
-      "result": "the region, with grown",
+      "result": "the region, with grown and overlaps (as region.create gives it: a region that grew over the next MIDI region wins over it)",
       "summary": "Replaces all the notes of a MIDI region."
     },
     {
@@ -2900,7 +3173,7 @@
           "type": "boolean"
         }
       ],
-      "result": "the region, with grown",
+      "result": "the region, with grown and overlaps (as region.create gives it)",
       "summary": "Adds notes to a MIDI region, keeping the ones it has."
     },
     {
@@ -2960,8 +3233,8 @@
           "type": "boolean"
         }
       ],
-      "result": "the region where it is now",
-      "summary": "Moves a region in time and/or to another track, as dragging it does (its automation goes along when the app is set to move it with regions)."
+      "result": "the region where it is now, with overlaps (as region.create gives it)",
+      "summary": "Moves a region in time and/or to another track, as dragging it does (its automation goes along when the app is set to move it with regions). A MIDI region wins over the MIDI regions it lands on, which are shortened, cut in two or removed; a loop it lands in stops where it begins."
     },
     {
       "changes_project": true,
@@ -3020,8 +3293,8 @@
           "type": "boolean"
         }
       ],
-      "result": "the copy",
-      "summary": "Copies a region to another place and/or track, as Option-dragging it does."
+      "result": "the copy, with overlaps (as region.create gives it)",
+      "summary": "Copies a region to another place and/or track, as Option-dragging it does. A MIDI copy wins over the MIDI regions it lands on, as with region.move."
     },
     {
       "changes_project": true,
@@ -3086,8 +3359,8 @@
           "unit": "quarter notes"
         }
       ],
-      "result": "the region",
-      "summary": "Changes a region's length, as dragging its right edge does."
+      "result": "the region, with overlaps (as region.create gives it; lengthened into a take folder, Pattern or Drummer region it ends where that one begins)",
+      "summary": "Changes a region's length, as dragging its right edge does. A MIDI region lengthened over the next one wins over it."
     },
     {
       "changes_project": true,
@@ -3149,8 +3422,8 @@
           "type": "array"
         }
       ],
-      "result": "the joined region",
-      "summary": "Joins regions of one track into one (Edit > Join)."
+      "result": "the joined region, with also_merged: how many regions between the joined ones went into it",
+      "summary": "Joins regions of one track into one (Edit > Join). A MIDI region that lay between the joined ones is merged in with its notes."
     },
     {
       "changes_project": true,
@@ -3211,8 +3484,8 @@
           "type": "boolean"
         }
       ],
-      "result": "the region; loop_beats is how long the loop runs after the region's end",
-      "summary": "Loops a region: it plays again and again after its end."
+      "result": "the region; loop_beats is how long the loop runs after the region's end (shortened to the next MIDI region: overlaps then has a loop_cut)",
+      "summary": "Loops a region: it plays again and again after its end. The loop of a MIDI region stops where the next MIDI region of its track begins."
     },
     {
       "changes_project": true,
@@ -3305,7 +3578,7 @@
           "type": "boolean"
         }
       ],
-      "result": "the region",
+      "result": "the region, with overlaps (a MIDI region's loop stops at the next MIDI region)",
       "summary": "Sets a region's name, mute and Region Inspector values."
     },
     {
@@ -4407,5 +4680,5 @@
     }
   ],
   "protocol": 1,
-  "version": "0.4.0"
+  "version": "0.5.0"
 }

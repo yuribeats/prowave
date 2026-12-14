@@ -491,6 +491,43 @@ impl Automation {
         });
     }
 
+    /// Audio FX `k` leaves this strip for another: its lanes are handed over (for
+    /// [`Automation::plugin_inserted`] on the strip it goes to), later ones move up.
+    pub fn take_plugin_lanes(&mut self, k: usize) -> Vec<PluginLane> {
+        let slot = k + 1;
+        let (gone, kept) = std::mem::take(&mut self.plugins)
+            .into_iter()
+            .partition(|l| l.slot as usize == slot);
+        self.plugins = kept;
+        self.plugin_removed(k);
+        gone
+    }
+
+    /// A plug-in was put in as Audio FX `k`: the lanes of the plug-ins from there on move
+    /// down, and `lanes` (what [`Automation::take_plugin_lanes`] gave on the strip it came
+    /// from) become its own, as far as the strip has room for them.
+    pub fn plugin_inserted(&mut self, k: usize, lanes: Vec<PluginLane>) {
+        let slot = k + 1;
+        for l in self.plugins.iter_mut().filter(|l| l.slot as usize >= slot) {
+            l.slot = l.slot.saturating_add(1);
+        }
+        self.retarget(|t| match t {
+            AutoTarget::Plugin { slot: s, param } if s as usize >= slot => {
+                Some(AutoTarget::Plugin {
+                    slot: s.saturating_add(1),
+                    param,
+                })
+            }
+            t => Some(t),
+        });
+        let room = MAX_PARAM_LANES.saturating_sub(self.fx.len() + self.plugins.len());
+        self.plugins
+            .extend(lanes.into_iter().take(room).map(|mut l| {
+                l.slot = slot as u8;
+                l
+            }));
+    }
+
     /// Send `k` was taken away: its lane goes, those of later sends move up.
     pub fn send_removed(&mut self, k: usize) {
         self.sends.retain(|l| l.slot as usize != k);

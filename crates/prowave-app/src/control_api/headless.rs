@@ -43,6 +43,7 @@ pub(crate) fn app_without_window(sync: Option<crate::engine_sync::EngineSync>) -
         shots: None,
         frames_since_record: 0,
         midi: None,
+        controllers: None,
         midi_out: None,
         mtc_in: None,
         clock_in: crate::clock_in::ClockIn::default(),
@@ -61,8 +62,22 @@ fn value_of(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+/// An explicit headless request enables this socket for this process only.
+/// Otherwise the first frame would close it to match the default menu setting.
+pub(super) fn attach_socket(app: &mut App, mut control: super::Control) {
+    {
+        app.ui.control_allowed = true;
+    }
+    control.core.headless = true;
+    app.control = Some(control);
+}
+
 /// Runs the app without a window until it is told to quit. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
+    if std::env::var_os(super::OFF_VAR).is_some_and(|v| !v.is_empty() && v != "0") {
+        eprintln!("control disabled by {}", super::OFF_VAR);
+        return 2;
+    }
     crate::i18n::init();
     let size = value_of(args, "--size")
         .and_then(|s| {
@@ -95,15 +110,14 @@ pub fn run(args: &[String]) -> i32 {
     let mut app = app_without_window(sync);
     app.autosave.quit_confirmed = true;
     app.ui.mixer.au_list = crate::plugins::choices();
-    let mut control = match super::Control::start_at(&socket, false) {
+    let control = match super::Control::start_at(&socket, false) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("control socket: {e}");
             return 1;
         }
     };
-    control.core.headless = true;
-    app.control = Some(control);
+    attach_socket(&mut app, control);
 
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     // SAFETY: the handler only stores to an atomic, which is safe in a signal handler.

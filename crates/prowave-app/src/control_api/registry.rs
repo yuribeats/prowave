@@ -180,6 +180,7 @@ pub fn all() -> &'static [Method] {
         v.extend(super::m_core::methods());
         v.extend(super::m_tracks::methods());
         v.extend(super::m_midi_fx::methods());
+        v.extend(super::m_midi_routing::methods());
         v.extend(super::m_kits::methods());
         v.extend(super::m_rack::methods());
         v.extend(super::m_rack_follow::methods());

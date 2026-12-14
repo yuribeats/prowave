@@ -7,6 +7,7 @@
 //! The recordings are files in this session's media folder; saving the project copies them
 //! into it.
 
+use crate::debug_log::{self, Area};
 use crate::i18n::{tr, trf};
 use crate::model::{Project, Region, RegionParams, TrackKind};
 #[cfg(not(target_os = "macos"))]
@@ -376,6 +377,10 @@ impl AudioRecorder {
         if self.takes.is_empty() {
             if self.failed && takes_over(p) {
                 p.recording = false;
+                debug_log::error(
+                    Area::Record,
+                    "Record is switched off again: the audio input could not be opened",
+                );
             } else if record && !targets(p).is_empty() {
                 let outcome = self.start(p, latency_us);
                 if outcome != Outcome::Nothing {
@@ -402,11 +407,19 @@ impl AudioRecorder {
     fn start(&mut self, p: &mut Project, latency_us: u32) -> Outcome {
         let Some(capture) = self.capture.as_mut() else {
             p.recording = false;
+            debug_log::error(
+                Area::Record,
+                "audio recording not started: there is no audio input",
+            );
             return Outcome::Failed(tr("Record: there is no audio input").into());
         };
         let dir = crate::project_io::recordings_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             p.recording = false;
+            debug_log::error(
+                Area::Record,
+                format!("audio recording not started: {}: {e}", dir.display()),
+            );
             return Outcome::Failed(trf("Cannot record: {}", &[&e]));
         }
         let start = p.position_beats.max(0.0);
@@ -424,6 +437,17 @@ impl AudioRecorder {
             };
             match capture.start(&path, track.input, latency_us) {
                 Ok(id) => {
+                    debug_log::info(
+                        Area::Record,
+                        format!(
+                            "audio recording started on track {} \"{}\" ({:?}, from {}), to {}",
+                            t + 1,
+                            track.name,
+                            track.input,
+                            capture.device_name(),
+                            path.display()
+                        ),
+                    );
                     track.regions.push(Region {
                         missing: None,
                         name: format!("*{}", track.name),
@@ -444,11 +468,25 @@ impl AudioRecorder {
                         path,
                     });
                 }
-                Err(e) => error = Some(trf("Cannot record: {}", &[&e])),
+                Err(e) => {
+                    debug_log::error(
+                        Area::Record,
+                        format!(
+                            "audio recording not started on track {} \"{}\": {e}",
+                            t + 1,
+                            track.name
+                        ),
+                    );
+                    error = Some(trf("Cannot record: {}", &[&e]));
+                }
             }
         }
         if self.takes.is_empty() {
             p.recording = false;
+            debug_log::warn(
+                Area::Record,
+                "Record is switched off again: no audio take could be started",
+            );
         }
         error.map_or(Outcome::Nothing, Outcome::Failed)
     }
@@ -466,6 +504,14 @@ impl AudioRecorder {
                 // Its region is gone: nothing would play this file.
                 let _ = capture.stop(take.id);
                 let _ = std::fs::remove_file(&take.path);
+                debug_log::warn(
+                    Area::Record,
+                    format!(
+                        "audio take discarded: its region on track {} is gone ({})",
+                        take.track + 1,
+                        take.path.display()
+                    ),
+                );
             }
         }
     }
@@ -475,6 +521,10 @@ impl AudioRecorder {
         let (mut kept, mut warning) = (None, None);
         for take in std::mem::take(&mut self.takes) {
             let Some(capture) = self.capture.as_mut() else {
+                debug_log::error(
+                    Area::Record,
+                    "audio recording stopped: the input was closed, the takes are not kept",
+                );
                 break;
             };
             let done = capture.stop(take.id);
@@ -484,11 +534,22 @@ impl AudioRecorder {
                 Ok(_) => Err(tr("no audio arrived from the input").to_string()),
                 Err(e) => Err(e.to_string()),
             };
+            let frames = done.as_ref().map_or(0, |d| d.frames);
             match (open, file) {
                 (true, Ok(file)) => {
                     apply_take(p, take.track, take.region, take.start, file, ctx);
                     kept = Some((take.track, take.region));
-                    if done.is_ok_and(|d| d.lost) {
+                    let lost = done.is_ok_and(|d| d.lost);
+                    debug_log::info(
+                        Area::Record,
+                        format!(
+                            "audio recording stopped: take kept on track {}, {frames} frames{}, {}",
+                            take.track + 1,
+                            if lost { ", part of it was lost" } else { "" },
+                            take.path.display()
+                        ),
+                    );
+                    if lost {
                         warning = Some(tr("Part of the recording was lost").to_string());
                     }
                 }
@@ -496,6 +557,17 @@ impl AudioRecorder {
                     if open {
                         p.tracks[take.track].regions.remove(take.region);
                     }
+                    debug_log::warn(
+                        Area::Record,
+                        format!(
+                            "audio recording stopped: take discarded on track {} ({}), {frames} frames captured",
+                            take.track + 1,
+                            match &file {
+                                Err(e) => e.as_str(),
+                                Ok(_) => "its region is gone",
+                            }
+                        ),
+                    );
                     if let Err(e) = file {
                         warning = Some(trf("Cannot record: {}", &[&e]));
                     }

@@ -190,6 +190,9 @@ pub struct RegionDoc {
     /// left out when it takes its track's (older files have none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub groove_q: Option<u8>,
+    /// A rack pattern's identifier and the source beat at this region's left edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rack_source: Option<(u64, f64)>,
 }
 
 /// The Flex edit of an audio region.
@@ -377,6 +380,30 @@ pub struct PluginDoc {
     /// `au` or `vst3`; empty for built-in plug-ins and in projects saved before VST3 support
     /// (those slots are Audio Units or built-in).
     pub format: String,
+    /// An effect's side-chain source: the `TrackDoc::key_id` of the track whose sound feeds
+    /// its side-chain input; 0 for none.
+    pub sidechain: u64,
+}
+
+/// One more destination of an External MIDI track: an output port (by name) and a channel, 1-16.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct MidiOutDoc {
+    pub port: String,
+    pub channel: u8,
+}
+
+impl Default for MidiOutDoc {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            channel: 1,
+        }
+    }
+}
+
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -437,12 +464,25 @@ pub struct TrackDoc {
     pub hidden: bool,
     /// The `Vca` track (its index in `tracks`) that controls this track's level.
     pub vca: Option<usize>,
+    /// The number plug-ins on other tracks name this track by as their side-chain source
+    /// (`PluginDoc::sidechain`); 0 for a track that feeds none.
+    pub key_id: u64,
     /// External MIDI tracks: the MIDI output port (by name) and the channel, 1-16.
     pub midi_port: Option<String>,
     pub midi_channel: u8,
     /// External MIDI: the program and bank sent when the track is routed (absent: none).
     pub midi_program: Option<u8>,
     pub midi_bank: Option<u16>,
+    /// The MIDI input the track listens to: the input port (by name; absent: all of them) and
+    /// the channel, 1-16 (0 or absent: all). Older files have neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub midi_in_port: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub midi_in_channel: u8,
+    /// External MIDI tracks: the destinations after `midi_port` and `midi_channel`, which
+    /// stay the first one (older versions of the program send to that one only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub midi_outs: Vec<MidiOutDoc>,
     /// SoundFont instrument: the `.sf2` file (its path) and the preset's bank and program.
     pub soundfont: Option<String>,
     pub soundfont_bank: u16,
@@ -627,10 +667,14 @@ impl Default for TrackDoc {
             folded: false,
             hidden: false,
             vca: None,
+            key_id: 0,
             midi_port: None,
             midi_channel: 1,
             midi_program: None,
             midi_bank: None,
+            midi_in_port: None,
+            midi_in_channel: 0,
+            midi_outs: Vec::new(),
             soundfont: None,
             soundfont_bank: 0,
             soundfont_program: 0,
@@ -720,6 +764,18 @@ pub struct ProjectDoc {
     /// its own height.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pane_heights: std::collections::BTreeMap<String, f32>,
+    /// Where the project was last bounced to, for the file panel of the next bounce. Absent
+    /// until the project is bounced, and in files from before it was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_bounce: Option<BounceTargetDoc>,
+}
+
+/// The file a bounce was written to: its folder, and its name without the extension.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct BounceTargetDoc {
+    pub folder: String,
+    pub name: String,
 }
 
 /// A time-signature change: `num/den` from the start of the 1-based `bar` on.
@@ -792,6 +848,7 @@ impl Default for ProjectDoc {
             show_master_track: false,
             header_hidden: Vec::new(),
             pane_heights: std::collections::BTreeMap::new(),
+            last_bounce: None,
         }
     }
 }

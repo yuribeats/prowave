@@ -90,6 +90,8 @@ const SUBMENUS: &[(&str, &[&str])] = &[
         ],
     ),
     ("Movie", &["Open Movie…", "Remove Movie"]),
+    // Edit > Audio Follows Tempo (`audio_follow.rs`).
+    (crate::audio_follow::MENU, &crate::audio_follow::MENU_ITEMS),
     (
         "Import",
         &[
@@ -253,6 +255,7 @@ const EDIT: &[&str] = &[
     "Set Region End to Playhead",
     "Repeat…",
     "Cut/Insert Time",
+    "Audio Follows Tempo",
     "-",
     "Mute On/Off",
     "Loop On/Off",
@@ -361,6 +364,7 @@ const RECORD: &[&str] = &[
     "Process Buffer",
     "Record / Mix Mode",
     "Switch to Record Mode When Arming",
+    "Record MIDI While Playing",
     "Send All Notes Off",
     "-",
     "New Take",
@@ -470,6 +474,9 @@ const HELP: &[&str] = &[
     #[cfg(unix)]
     "Allow Control by Other Programs",
     "-",
+    "Show Log in Finder",
+    "Copy Diagnostics",
+    "-",
     "About Pro Wave (Yuri's Version)",
 ];
 
@@ -549,6 +556,7 @@ pub(crate) const CHECKABLE: &[&str] = &[
     "Medium",
     "Large",
     "Switch to Record Mode When Arming",
+    "Record MIDI While Playing",
     "Show Toolbar",
     "Show Track Header",
     "Show Ruler",
@@ -562,6 +570,9 @@ pub(crate) const CHECKABLE: &[&str] = &[
 
 /// Whether `label` shows a check mark when it is on: [`CHECKABLE`] and the Language entries.
 pub(crate) fn is_checkable(label: &str) -> bool {
+    if crate::audio_follow::menu_handles(label) {
+        return true;
+    }
     CHECKABLE.contains(&label)
         || Lang::from_native_name(label).is_some()
         || crate::arrange_nav::checkable(label)
@@ -891,6 +902,8 @@ const ALWAYS: &[&str] = &[
     "Zoom to Fit",
     "Record",
     "Capture Recording",
+    "Show Log in Finder",
+    "Copy Diagnostics",
     "Tips",
     "Show Tips",
     "Show Toolbar",
@@ -910,6 +923,7 @@ const ALWAYS: &[&str] = &[
     "Apply Follow Rack Groove",
     "Record / Mix Mode",
     "Switch to Record Mode When Arming",
+    "Record MIDI While Playing",
     "Show Tempo Track",
     "Show Marker Track",
     "Show Signature Track",
@@ -1028,6 +1042,7 @@ pub(crate) fn implemented(label: &str) -> bool {
         || theme::menu_handles(label)
         || crate::select_similar::handles(label)
         || crate::marker_number::handles(label)
+        || crate::audio_follow::menu_handles(label)
         || buffer_frames(label).is_some()
         || crate::engine_mode::process_frames(label).is_some()
 }
@@ -1064,6 +1079,9 @@ fn region_starts(p: &Project) -> Vec<f64> {
 
 /// Whether `label` shows a check mark (what it shows is visible).
 pub(crate) fn checked(label: &str, p: &Project, s: &crate::UiState) -> bool {
+    if crate::audio_follow::menu_handles(label) {
+        return crate::audio_follow::menu_checked(label, s);
+    }
     if let Some(on) = theme::menu_checked(label) {
         return on;
     }
@@ -1096,6 +1114,7 @@ pub(crate) fn checked(label: &str, p: &Project, s: &crate::UiState) -> bool {
             crate::engine_mode::process_frames(label) == Some(s.process_buffer)
         }
         "Switch to Record Mode When Arming" => s.modes.auto_record,
+        "Record MIDI While Playing" => s.modes.record_played,
         "Show Tempo Track" => s.tracks.show_tempo,
         "Show Marker Track" => s.tracks.show_markers,
         "Show Signature Track" => s.tracks.show_signatures,
@@ -1142,6 +1161,9 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
     if crate::marker_number::apply(label, p, s) {
         return;
     }
+    if crate::audio_follow::menu_apply(label, s) {
+        return;
+    }
     match label {
         _ if SettingsTab::from_menu(label).is_some() => {
             s.settings_tab = SettingsTab::from_menu(label)
@@ -1182,6 +1204,8 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
         "Show Project Notes" => s.show_notes = !s.show_notes,
         "Show Media Browser" => s.browser.toggle(crate::file_browser::Tab::Files),
         "Capture Recording" => s.capture_cmd = true,
+        "Show Log in Finder" => s.debug_cmd = Some(crate::diagnostics::Cmd::ShowLog),
+        "Copy Diagnostics" => s.debug_cmd = Some(crate::diagnostics::Cmd::Copy),
         "Check for Updates…" => s.update_check = true,
         "Check for Updates Automatically" => {
             s.update_auto = !s.update_auto;
@@ -1235,6 +1259,7 @@ pub(crate) fn apply(label: &str, p: &mut Project, s: &mut crate::UiState) {
         }
         "Record / Mix Mode" => crate::engine_mode::toggle(s),
         "Switch to Record Mode When Arming" => crate::engine_mode::toggle_auto_record(s),
+        "Record MIDI While Playing" => crate::engine_mode::toggle_record_played(s),
         "Show Tempo Track" => s.tracks.show_tempo = !s.tracks.show_tempo,
         "Show Marker Track" => s.tracks.show_markers = !s.tracks.show_markers,
         "Show Signature Track" => s.tracks.show_signatures = !s.tracks.show_signatures,
@@ -2032,7 +2057,12 @@ mod tests {
                 (
                     updates(s),
                     s.show_midi_fx,
-                    (s.software_monitoring, s.fit.on_drop, s.midi_export_follow),
+                    (
+                        s.software_monitoring,
+                        s.fit.on_drop,
+                        s.midi_export_follow,
+                        s.flex.auto.how,
+                    ),
                     s.low_latency,
                     (s.io_buffer, s.process_buffer, s.modes.clone()),
                     s.bottom == Bottom::ChannelRack,
@@ -2042,6 +2072,7 @@ mod tests {
                 ),
                 (
                     s.capture_cmd,
+                    s.debug_cmd,
                     s.show_tips,
                     s.show_toolbar,
                     s.show_notes,
@@ -2190,6 +2221,8 @@ mod tests {
                 "Small",
                 // The nudge value it starts with.
                 "Set Nudge Value to Division",
+                // The Audio Follows Tempo choice it starts with.
+                "Follow Tempo, Keep Pitch",
                 // Logic's default.
                 "Snap Regions to Relative Value",
                 // The selected region may be the only one like it.

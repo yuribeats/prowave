@@ -464,6 +464,32 @@ fn icon_key(
         led,
         Legend::Custom,
     );
+    let a11y_label = match ic {
+        Icon::Info => "Show Inspector",
+        Icon::Help => "Show Tips",
+        Icon::Toolbar => "Show Toolbar",
+        Icon::Mixer => "Show Mixer",
+        Icon::Scissors => "Show Piano Roll",
+        Icon::Appearance => "Appearance",
+        Icon::Rewind => "Rewind",
+        Icon::Forward => "Forward",
+        Icon::ToStart => "Go to Beginning",
+        Icon::Stop => "Stop",
+        Icon::Play => "Play",
+        Icon::Record => "Record",
+        Icon::Capture => "Capture Recording",
+        Icon::Cycle => "Cycle",
+        Icon::Shield => "Low Latency Mode",
+        Icon::Metronome => "Metronome",
+        Icon::List => "List Editors",
+        Icon::NotePad => "Note Pad",
+        Icon::Loops => "Loop Browser",
+        Icon::Windows => "Browsers",
+    };
+    resp.widget_info(|| match led {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::Button, true, on, a11y_label),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, true, a11y_label),
+    });
     // A latched key sits in its well: a soft shade along the top of its face.
     if down {
         let face = rect.translate(vec2(0.0, 1.0));
@@ -1264,6 +1290,8 @@ fn latency_chip(ui: &Ui, g: &Painter, bezel: Rect, s: &crate::UiState) -> bool {
             },
             trf("{} ms", &[&format!("{:.1}", s.round_trip_ms)])
         ));
+    let mode_label = format!("Engine Mode {}", s.modes.mode.label());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &mode_label));
     let glass = hw::lcd(g, bezel);
     let g = &g.with_clip_rect(glass);
     let ink = theme::LCD_INK();
@@ -1409,6 +1437,11 @@ pub(crate) fn master_volume(
     }
     if resp.double_clicked() {
         p.master_vol = 1.0;
+    }
+    if let Some(value) =
+        hw::accessible_slider(&resp, p.master_vol, 0.0..=2.0, 0.01, "Master Volume")
+    {
+        p.master_vol = value;
     }
     let x_of = |f: f32| rect.left() + f * rect.width();
 

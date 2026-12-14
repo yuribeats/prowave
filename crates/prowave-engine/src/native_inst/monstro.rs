@@ -243,7 +243,7 @@ fn table() -> Vec<(String, Kind)> {
             t.push((format!("{what} Osc {osc} {src}"), Knob(-1000, 1000, 0, "")));
         }
     }
-    t.push(("Level".to_string(), Knob(-48, 12, 0, "dB")));
+    t.push(("Level".to_string(), Knob(-48, 12, -18, "dB")));
     t
 }
 
@@ -1203,6 +1203,8 @@ mod tests {
     fn the_modulations_differ_and_the_lfo_moves_the_pitch() {
         let render = |set: &[(usize, f32)]| {
             let mut v = defaults();
+            // Compare the modulation modes at the same 0 dB reference level.
+            v[LEVEL] = 0.0;
             for (k, x) in set {
                 v[*k] = *x;
             }

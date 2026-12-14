@@ -12,6 +12,9 @@
 //! Plug-in windows float above the main window; a floating window and full screen do not
 //! mix, so entering full screen drops it to the normal level (and stops it hiding while
 //! another app is in front), and leaving restores both and the window's exact frame.
+//!
+//! While the main window fills the screen, a plug-in window opens over it in the same space
+//! instead of in full screen of its own (`set_behavior`).
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
@@ -55,6 +58,36 @@ pub(crate) fn letterbox(content: NSSize, natural: NSSize, grow: bool) -> NSRect 
         y = y.round();
     }
     NSRect::new(NSPoint::new(x, y), NSSize::new(bw, bh))
+}
+
+/// Whether another window of the app (the main window) fills the screen.
+fn other_window_is_full(window: &NSWindow) -> bool {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    let windows = objc2_app_kit::NSApplication::sharedApplication(mtm).windows();
+    windows.iter().any(|w| {
+        !std::ptr::eq(&*w, window) && w.styleMask().contains(NSWindowStyleMask::FullScreen)
+    })
+}
+
+/// How the window joins full screen. While the main window fills the screen (`beside`), a
+/// plug-in window is its companion: it opens over it, in the same space, and cannot have a
+/// space of its own (AppKit would otherwise open every new window in full screen too).
+/// Otherwise its green button gives it a space of its own.
+fn set_behavior(window: &NSWindow, beside: bool) {
+    let both = NSWindowCollectionBehavior::FullScreenPrimary
+        | NSWindowCollectionBehavior::FullScreenAuxiliary;
+    let want = if beside {
+        NSWindowCollectionBehavior::FullScreenAuxiliary
+    } else {
+        NSWindowCollectionBehavior::FullScreenPrimary
+    };
+    let have = window.collectionBehavior();
+    let new = (have & !both) | want;
+    if new != have {
+        window.setCollectionBehavior(new);
+    }
 }
 
 struct State {
@@ -157,9 +190,7 @@ impl WindowLayout {
         native: bool,
     ) -> Self {
         window.setStyleMask(window.styleMask() | NSWindowStyleMask::Resizable);
-        window.setCollectionBehavior(
-            window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenPrimary,
-        );
+        set_behavior(window, other_window_is_full(window));
         window.setBackgroundColor(Some(&NSColor::blackColor()));
         if !native {
             window.setContentAspectRatio(natural);
@@ -243,6 +274,10 @@ impl WindowLayout {
             } else if t.elapsed() > std::time::Duration::from_secs(3) {
                 s.did_exit();
             }
+        }
+        // The main window went into or out of full screen since.
+        if !s.full.get() && s.asked.get().is_none() {
+            set_behavior(&s.window, other_window_is_full(&s.window));
         }
         if let Some(frame) = s.restore.take() {
             let f = s.window.frame();

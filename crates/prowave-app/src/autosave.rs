@@ -83,7 +83,11 @@ impl Autosave {
             return;
         };
         match writer.join() {
-            Ok(Ok(took)) => tracing::debug!("recovery copy written in {took:?}"),
+            Ok(Ok(took)) => tracing::info!(
+                "recovery copy written to {} in {} ms",
+                self.dir().display(),
+                took.as_millis()
+            ),
             Ok(Err(e)) => tracing::warn!("the recovery copy could not be written: {e}"),
             Err(_) => tracing::warn!("the recovery copy's thread ended early"),
         }
@@ -246,6 +250,7 @@ impl App {
                 self.autosave.offers.clear();
             }
             Some(false) => {
+                tracing::info!("recovery copy of \"{}\" discarded", c.name);
                 recovery::discard(&c);
                 self.autosave.offers.remove(0);
             }
@@ -259,6 +264,11 @@ impl App {
     pub fn recover(&mut self, c: &Candidate, ctx: &egui::Context) {
         match recovery::open(c, ctx) {
             Ok((p, warnings)) => {
+                tracing::info!(
+                    "recovery copy of \"{}\" opened from {}",
+                    c.name,
+                    c.dir.display()
+                );
                 self.replace(p, c.original.clone());
                 self.saved = recovery::never_saved();
                 if self.autosave.dir.is_some() {

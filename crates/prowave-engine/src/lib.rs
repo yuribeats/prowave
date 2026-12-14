@@ -115,8 +115,8 @@ pub use crate::flex::{
     PitchShift, WarpPoint, MAX_POINTS as MAX_FLEX_POINTS,
 };
 pub use crate::fx::{
-    eq_response_db, response_db, Chain, Fx, FxKind, ParamInfo, Pdc, AMP_CABS, AMP_MODELS,
-    MAX_FX_PARAMS, MAX_INSERTS,
+    eq_response_db, response_db, Chain, Fx, FxKind, KeyFeed, ParamInfo, Pdc, Sidechain, AMP_CABS,
+    AMP_MODELS, MAX_FX_PARAMS, MAX_INSERTS,
 };
 pub use crate::live_groove::LiveGroove;
 pub use crate::melody::{Algorithm, Blob, NoteAnalysis};
@@ -136,9 +136,13 @@ pub use crate::native_inst::{
 };
 pub use crate::note_render::{NoteChange, Resynth, SegmentCache};
 pub use crate::output::OfflineOutput;
-pub use crate::output::{peak_of, Engine, EngineError};
+pub use crate::output::{
+    peak_of, set_stereo_out_override, stereo_out_override, Engine, EngineError,
+};
 pub use crate::pitch_tracker::{track_pitch, PitchTrack, PITCH_HOP};
-pub use crate::plugin_track::{BlockProcessor, BlockTransport, PluginTrack, INSTRUMENT_PARAM};
+pub use crate::plugin_track::{
+    BlockProcessor, BlockTransport, PluginTrack, INSTRUMENT_PARAM, SC_NONE, SC_SLOTS,
+};
 pub use crate::prerender::{
     plugin_host_delay, prerender_delay, PROCESS_BUFFER_LARGE, PROCESS_BUFFER_MEDIUM,
     PROCESS_BUFFER_SMALL,

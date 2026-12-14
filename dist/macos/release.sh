@@ -24,7 +24,7 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
 for t in "${TARGETS[@]}"; do
   rustup target list --installed | grep -qx "$t" || rustup target add "$t"
-  cargo build --release -p prowave-app --target "$t"
+  cargo build --release --locked -p prowave-app -p prowavectl --target "$t"
 done
 
 STAGE="$(mktemp -d)"
@@ -34,6 +34,12 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create -output "$APP/Contents/MacOS/prowave" \
   "$TARGET_DIR/aarch64-apple-darwin/release/prowave" \
   "$TARGET_DIR/x86_64-apple-darwin/release/prowave"
+mkdir -p "$APP/Contents/Helpers"
+CLIENT="$APP/Contents/Helpers/prowavectl"
+lipo -create -output "$CLIENT" "$TARGET_DIR/aarch64-apple-darwin/release/prowavectl" "$TARGET_DIR/x86_64-apple-darwin/release/prowavectl"
+codesign --force --sign - "$CLIENT"
+codesign --verify --strict "$CLIENT"
+lipo "$CLIENT" -verify_arch arm64 x86_64
 cp dist/macos/prowave.icns "$APP/Contents/Resources/prowave.icns"
 # The licence and the notices of the works inside the program (fonts, CMUdict, CHIMERA, WORLD,
 # the Rust crates).
@@ -56,9 +62,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>${NAME} records audio from your inputs.</string>
+$(cat dist/macos/document-types.plist)
 </dict>
 </plist>
 EOF
+plutil -lint "$APP/Contents/Info.plist"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 lipo -archs "$APP/Contents/MacOS/prowave"

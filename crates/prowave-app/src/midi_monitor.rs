@@ -264,7 +264,7 @@ pub fn show(
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let outputs = crate::midi_out::ports();
     let inputs = input_names();
-    let clock = crate::midi_out::clock_ports();
+    let clock = crate::midi_out::clock_targets(p.midi_clock_in.as_deref());
     let mut panic = false;
     let (open, _) = hw_utilities::window(
         ctx,
@@ -425,9 +425,9 @@ fn panel(
     hu::section(ui, tr("Ports"));
     let mut all: Vec<String> = outputs.to_vec();
     for t in &p.tracks {
-        if let Some(port) = &t.midi_port {
-            if !all.contains(port) {
-                all.push(port.clone());
+        for (port, _) in crate::midi_routing::destinations(t) {
+            if !all.contains(&port) {
+                all.push(port);
             }
         }
     }
@@ -525,7 +525,7 @@ fn panel(
                 on,
                 Some(on),
                 legend,
-                true,
+                p.midi_clock_in.as_deref() != Some(port),
             )
             .clicked()
             {
@@ -534,10 +534,13 @@ fn panel(
             let tracks: Vec<String> = p
                 .tracks
                 .iter()
-                .filter(|t| {
-                    t.kind == TrackKind::ExternalMidi && t.midi_port.as_deref() == Some(port)
+                .filter(|t| t.kind == TrackKind::ExternalMidi)
+                .flat_map(|t| {
+                    crate::midi_routing::destinations(t)
+                        .into_iter()
+                        .filter(|(to, _)| to == port)
+                        .map(|(_, ch)| format!("{} {} {ch}", t.name, tr("Ch")))
                 })
-                .map(|t| format!("{} {} {}", t.name, tr("Ch"), t.midi_channel))
                 .collect();
             let shown = hw::fit(
                 &g,
@@ -593,6 +596,36 @@ fn panel(
                     );
                 }
             }
+        }
+        if dir == Dir::In {
+            // The tracks that listen to this device (see `midi_routing.rs`).
+            let tracks: Vec<String> = p
+                .tracks
+                .iter()
+                .filter(|t| {
+                    crate::midi_routing::holds_midi(t) && t.midi_io.in_port.as_deref() == Some(port)
+                })
+                .map(|t| match t.midi_io.in_channel {
+                    0 => t.name.clone(),
+                    ch => format!("{} {} {ch}", t.name, tr("Ch")),
+                })
+                .collect();
+            let shown = hw::fit(
+                &g,
+                &tracks.join(", "),
+                Face::Body,
+                10.5,
+                r.right() - tracks_x - 10.0,
+            );
+            hw::text(
+                &g,
+                pos2(tracks_x, r.center().y),
+                Align2::LEFT_CENTER,
+                &shown,
+                Face::Body,
+                10.5,
+                theme::INK2(),
+            );
         }
         hw::seam_h(&g, r.x_range(), r.bottom() - 1.0);
     };

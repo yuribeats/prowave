@@ -67,6 +67,31 @@ fn rpc_wait(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
     Ok(Reply::Later)
 }
 
+// ------------------------------------------------------------------ debug
+
+/// The most events `debug.log` gives in one answer.
+const MAX_LOG_LINES: i64 = 5000;
+
+fn debug_log(_: &mut Cx, params: &P) -> Result<Reply, RpcError> {
+    use crate::debug_log::{self, Area, Level};
+    let count = params
+        .i64("lines")
+        .unwrap_or(crate::diagnostics::REPORT_LINES as i64)
+        .clamp(1, MAX_LOG_LINES) as usize;
+    let area = params.str("area").and_then(Area::parse);
+    let level = params.str("level").and_then(Level::parse);
+    let lines = debug_log::tail(count, area, level);
+    ok(json!({
+        "file": debug_log::path().map(|p| p.display().to_string()),
+        "count": lines.len(),
+        "lines": lines,
+    }))
+}
+
+fn debug_info(cx: &mut Cx, _: &P) -> Result<Reply, RpcError> {
+    ok(crate::diagnostics::info(cx.app))
+}
+
 // ------------------------------------------------------------------ state
 
 fn state_get(cx: &mut Cx, params: &P) -> Result<Reply, RpcError> {
@@ -540,6 +565,18 @@ pub fn methods() -> Vec<Method> {
                 p("timeout_ms", Ty::Num, "answer after this long at the latest (default 5000)").unit("milliseconds").range(1.0, 60000.0),
             ],
             "{waited_ms}", rpc_wait),
+        m("debug.log", "The last events of the app's debug log (what the app did and when: devices, MIDI ports, plug-ins, project files, bounces, recordings, control calls), oldest first.",
+            vec![
+                p("lines", Ty::Int, "how many events (default 200)").range(1.0, MAX_LOG_LINES as f64),
+                p("area", Ty::Str, "only events about this part of the app").vals(crate::debug_log::Area::NAMES),
+                p("level", Ty::Str, "only events at this level or above (default info: all)").vals(crate::debug_log::Level::NAMES),
+            ],
+            "{file (the log's path, null when the app writes none), count, lines: [\"2026-11-27 14:03:05.123 INFO  audio   message\"]}; an event of several lines (a panic's backtrace) is one string",
+            debug_log),
+        m("debug.info", "The facts Help > Copy Diagnostics gathers: the version, the system, the audio device and its settings, the MIDI ports, the plug-in counts and the project's file.",
+            vec![],
+            "{app: {name, version, commit, os, pid, log}, audio: {device, output_uid, input_uid, sample_rate, buffer_frames, mode, overloads} or null without an engine, midi: {inputs_open, outputs}, plugins: {audio_units, vst3, instruments, quarantined, running}, project: {name, path, tracks, unsaved_changes}}",
+            debug_info),
         m("state.get", "The whole project and the state of the app in one object.",
             vec![
                 p("regions", Ty::Bool, "include each track's regions (default true)"),

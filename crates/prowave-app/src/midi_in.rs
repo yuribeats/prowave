@@ -1,43 +1,98 @@
-//! MIDI keyboard input: connects to the first MIDI input port (not the system's "Through"
-//! port) and turns its note messages into [`LiveNote`]s for the app to play and record.
-//! Without a MIDI device nothing happens; the app looks again every few seconds.
+//! MIDI input: every MIDI input port of this computer is open at once (not the system's
+//! "Through" port, and not a port another input has to itself), and each note message is handed
+//! to the app with the device it came from and its channel, for `midi_routing.rs` to send to
+//! the tracks that listen to it. Ports that come and go are followed while the app runs.
 
 use crate::recorder::LiveNote;
 use midir::{MidiInput, MidiInputConnection};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often to look for a MIDI keyboard while none is connected.
+/// How often the ports are looked at again (a device plugged in or pulled out). On macOS the
+/// system also says when one came or went.
 const RESCAN: Duration = Duration::from_secs(3);
 
-pub struct MidiIn {
-    connection: Option<MidiInputConnection<()>>,
-    port: Option<String>,
-    /// A port another input uses (MIDI Time Code): this one leaves it alone, since some systems
-    /// let only one program or connection open a port.
-    avoided: Option<String>,
-    /// The port the project asks for (Project Settings > MIDI), used when it is there.
-    preferred: Option<String>,
-    tx: SyncSender<LiveNote>,
-    rx: Receiver<LiveNote>,
-    last_try: Option<Instant>,
+/// A message from a device: the port's name, the channel (1-16) and what was played.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub device: Arc<str>,
+    pub channel: u8,
+    pub note: LiveNote,
 }
 
-/// Which of the ports to open: the one the project asks for if it is there, else the first
-/// that is not a system "Through" port. A port another input uses (`avoided`) is never taken.
-fn pick_port(names: &[String], preferred: Option<&str>, avoided: Option<&str>) -> Option<usize> {
-    let usable = |name: &str| !name.is_empty() && avoided != Some(name);
-    preferred
-        .and_then(|want| names.iter().position(|n| n == want && usable(n)))
-        .or_else(|| {
-            names
-                .iter()
-                .position(|n| !n.to_lowercase().contains("through") && usable(n))
-        })
+/// The input ports open now, for the interface (which devices are there).
+static OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The names of the input ports that are open now.
+pub fn open_ports() -> Vec<String> {
+    OPEN.lock().map(|o| o.clone()).unwrap_or_default()
+}
+
+/// The names of the MIDI input ports on this computer, without the system's "Through" port.
+pub fn ports() -> Vec<String> {
+    crate::clock_in::ports()
+}
+
+pub struct MidiIn {
+    /// The open ports, by name. Two devices of the same name are two entries.
+    conns: Vec<(String, MidiInputConnection<()>)>,
+    /// Ports another input uses (MIDI Time Code): this one leaves them alone, since some
+    /// systems let only one program or connection open a port.
+    avoided: Vec<String>,
+    tx: SyncSender<Event>,
+    rx: Receiver<Event>,
+    last_scan: Option<Instant>,
+    /// The output ports at the last look (`None`: not looked yet), for the debug log.
+    outputs: Option<Vec<String>>,
+    /// Set by the system's notice that a device came or went (macOS).
+    changed: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    notify: Option<coremidi::Client>,
+    /// The window, woken when a message arrives or a device comes or goes.
+    ctx: Option<egui::Context>,
+}
+
+/// Whether the keyboard input opens a port of this name.
+fn usable(name: &str, avoided: &[String]) -> bool {
+    !name.is_empty()
+        && !name.to_lowercase().contains("through")
+        && !avoided.iter().any(|a| a == name)
+}
+
+/// Names for a log line: "A, B", or "none".
+fn list_text(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// What a look at the ports asks for: the ports to open (indices into `names`) and the
+/// connections to close (indices into `open`). A port that is open stays open and is never
+/// opened twice; when the number of devices of one name changes, all of that name are opened
+/// again, since nothing says which of them went.
+fn plan(names: &[String], open: &[String], avoided: &[String]) -> (Vec<usize>, Vec<usize>) {
+    let count = |list: &[String], name: &str| list.iter().filter(|n| *n == name).count();
+    let keeps = |name: &str| usable(name, avoided) && count(names, name) == count(open, name);
+    let to_open = (0..names.len())
+        .filter(|&i| usable(&names[i], avoided) && !keeps(&names[i]))
+        .collect();
+    let to_close = (0..open.len()).filter(|&i| !keeps(&open[i])).collect();
+    (to_open, to_close)
+}
+
+/// The channel (1-16) and the event of a raw MIDI message (see [`parse`]).
+pub fn parse_channel(msg: &[u8]) -> Option<(u8, LiveNote)> {
+    let note = parse(msg)?;
+    Some(((msg[0] & 0x0f) + 1, note))
 }
 
 /// The note, sustain pedal, pitch bend or channel pressure in a raw MIDI message, if it is one
-/// (Note On with velocity 0 is a Note Off). The channel is ignored; other messages are too.
+/// (Note On with velocity 0 is a Note Off), whatever its channel ([`parse_channel`] gives that).
+/// Other messages are ignored.
 pub fn parse(msg: &[u8]) -> Option<LiveNote> {
     let status = *msg.first()?;
     match status & 0xf0 {
@@ -68,6 +123,10 @@ pub fn parse(msg: &[u8]) -> Option<LiveNote> {
                 0xb0 if pitch == crate::recorder::SUSTAIN => {
                     Some(LiveNote::Sustain { val: vel.min(127) })
                 }
+                0xb0 => Some(LiveNote::Cc {
+                    cc: pitch,
+                    val: vel.min(127),
+                }),
                 0x90 if vel > 0 => Some(LiveNote::On {
                     pitch,
                     vel: vel.min(127),
@@ -80,93 +139,164 @@ pub fn parse(msg: &[u8]) -> Option<LiveNote> {
 }
 
 impl MidiIn {
-    pub fn new() -> Self {
+    /// Opens every input port there is. `ctx`: the window to wake when something arrives.
+    pub fn new(ctx: Option<egui::Context>) -> Self {
         // Bounded: a device that floods the port cannot fill the memory.
         let (tx, rx) = sync_channel(4096);
         let mut midi = Self {
-            connection: None,
-            port: None,
-            avoided: None,
-            preferred: None,
+            conns: Vec::new(),
+            avoided: Vec::new(),
             tx,
             rx,
-            last_try: None,
+            last_scan: None,
+            outputs: None,
+            changed: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            notify: None,
+            ctx,
         };
-        midi.connect();
+        midi.scan();
         midi
     }
 
-    /// Keeps away from the port named `name` (or stops doing so with `None`): a connection to
-    /// it is closed, and the keyboard is looked for on the other ports.
-    pub fn avoid(&mut self, name: Option<&str>) {
-        if self.avoided.as_deref() == name {
-            return;
-        }
-        self.avoided = name.map(str::to_string);
-        if self.port.is_some() && self.port == self.avoided {
-            self.connection = None;
-            self.port = None;
-        }
-        // Look again at once: the port that was avoided may be the keyboard.
-        self.last_try = None;
+    /// Whether the port named `name` is open.
+    pub fn is_open(&self, name: &str) -> bool {
+        self.conns.iter().any(|c| c.0 == name)
     }
 
-    /// Asks for the port named `name` (or any keyboard again with `None`): a connection to
-    /// another port is closed, and the wanted one is opened as soon as it is there.
-    pub fn prefer(&mut self, name: Option<&str>) {
-        if self.preferred.as_deref() == name {
+    /// Keeps away from the ports named in `names`: a connection to one is closed, and a port
+    /// no longer named is opened again.
+    pub fn avoid(&mut self, names: &[&str]) {
+        if self
+            .avoided
+            .iter()
+            .map(String::as_str)
+            .eq(names.iter().copied())
+        {
             return;
         }
-        self.preferred = name.map(str::to_string);
-        if self.preferred.is_some() && self.port != self.preferred {
-            self.connection = None;
-            self.port = None;
-        }
-        self.last_try = None;
+        self.avoided = names.iter().map(|n| n.to_string()).collect();
+        // Look again at once.
+        self.last_scan = None;
     }
 
-    fn connect(&mut self) {
-        self.last_try = Some(Instant::now());
+    /// Opens the ports that came and closes those that went.
+    fn scan(&mut self) {
+        self.last_scan = Some(Instant::now());
+        self.changed.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if self.notify.is_none() {
+            let (changed, ctx) = (self.changed.clone(), self.ctx.clone());
+            self.notify = coremidi::Client::new_with_notifications(
+                "Pro Wave inputs",
+                move |_n: &coremidi::Notification| {
+                    changed.store(true, Ordering::Relaxed);
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                },
+            )
+            .ok();
+        }
+        let names: Vec<String> = {
+            let Ok(input) = MidiInput::new(crate::APP_NAME) else {
+                return;
+            };
+            (input.ports().iter())
+                .map(|p| input.port_name(p).unwrap_or_default())
+                .collect()
+        };
+        // The output ports are looked at here too, for the debug log only: nothing else
+        // watches them come and go.
+        let outputs = crate::midi_out::ports();
+        if let Some(before) = self.outputs.as_ref() {
+            let (new, gone) = crate::debug_log::changes(before, &outputs);
+            for name in new {
+                tracing::info!("MIDI output port appeared: {name}");
+            }
+            for name in gone {
+                tracing::info!("MIDI output port disappeared: {name}");
+            }
+        } else {
+            tracing::info!("MIDI output ports: {}", list_text(&outputs));
+            tracing::info!("MIDI input ports: {}", list_text(&names));
+        }
+        self.outputs = Some(outputs);
+        let open: Vec<String> = self.conns.iter().map(|c| c.0.clone()).collect();
+        let (to_open, to_close) = plan(&names, &open, &self.avoided);
+        for &i in to_close.iter().rev() {
+            let (name, _) = self.conns.remove(i);
+            tracing::info!("MIDI input port disappeared or closed: {name}");
+        }
+        for i in to_open {
+            // Which of the devices of this name it is.
+            let nth = names[..i].iter().filter(|n| **n == names[i]).count();
+            self.open(&names[i], nth);
+        }
+        if let Ok(mut o) = OPEN.lock() {
+            *o = self.conns.iter().map(|c| c.0.clone()).collect();
+        }
+    }
+
+    /// Opens the `nth` port named `name`.
+    fn open(&mut self, name: &str, nth: usize) {
         let Ok(input) = MidiInput::new(crate::APP_NAME) else {
             return;
         };
-        let ports = input.ports();
-        let names: Vec<String> = ports
-            .iter()
-            .map(|p| input.port_name(p).unwrap_or_default())
-            .collect();
-        let Some(index) = pick_port(&names, self.preferred.as_deref(), self.avoided.as_deref())
+        let Some(port) = input
+            .ports()
+            .into_iter()
+            .filter(|p| input.port_name(p).is_ok_and(|n| n == name))
+            .nth(nth)
         else {
             return;
         };
-        let (port, name) = (&ports[index], names[index].clone());
-        let tx = self.tx.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let device: Arc<str> = Arc::from(name);
+        // Whether anything has arrived from this port since it was opened. The callback runs
+        // on the system's MIDI thread, not the audio thread: it may write to the log.
+        let heard = AtomicBool::new(false);
         match input.connect(
-            port,
+            &port,
             "prowave-in",
             move |_stamp, msg, _| {
-                if let Some(note) = parse(msg) {
-                    let _ = tx.try_send(note);
+                if !heard.swap(true, Ordering::Relaxed) {
+                    tracing::info!("first data from {device} ({} bytes)", msg.len());
+                }
+                if let Some((channel, note)) = parse_channel(msg) {
+                    let _ = tx.try_send(Event {
+                        device: device.clone(),
+                        channel,
+                        note,
+                    });
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
                 }
             },
             (),
         ) {
             Ok(connection) => {
-                tracing::info!("MIDI input: {name}");
-                self.connection = Some(connection);
-                self.port = Some(name);
+                tracing::info!("MIDI input port opened: {name}");
+                self.conns.push((name.to_string(), connection));
             }
             Err(e) => tracing::warn!("cannot open MIDI input {name}: {e}"),
         }
     }
 
-    /// Appends the notes played since the last call to `out`.
-    pub fn poll(&mut self, out: &mut Vec<LiveNote>) {
-        if self.connection.is_none() && self.last_try.is_none_or(|t| t.elapsed() >= RESCAN) {
-            self.connect();
+    /// Appends what was played since the last call to `out`, in arrival order.
+    pub fn poll(&mut self, out: &mut Vec<Event>) {
+        if self.changed.load(Ordering::Relaxed)
+            || self.last_scan.is_none_or(|t| t.elapsed() >= RESCAN)
+        {
+            self.scan();
         }
-        while let Ok(note) = self.rx.try_recv() {
-            out.push(note);
+        while let Ok(event) = self.rx.try_recv() {
+            out.push(event);
+        }
+        // A device plugged in while the window is still is found at the next look.
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_after(RESCAN);
         }
     }
 }
@@ -221,27 +351,112 @@ mod tests {
     }
 
     #[test]
+    fn control_changes_become_live_cc_events() {
+        assert_eq!(
+            parse(&[0xb0, 1, 127]),
+            Some(LiveNote::Cc { cc: 1, val: 127 }),
+            "modulation wheel"
+        );
+        assert_eq!(
+            parse(&[0xb5, 14, 64]),
+            Some(LiveNote::Cc { cc: 14, val: 64 }),
+            "knob CC"
+        );
+        assert_eq!(
+            parse_channel(&[0xb3, 74, 100]),
+            Some((4, LiveNote::Cc { cc: 74, val: 100 }))
+        );
+    }
+
+    #[test]
     fn other_messages_are_ignored() {
-        assert_eq!(parse(&[0xb0, 1, 127]), None, "modulation");
+        assert_eq!(parse(&[0xc0, 5]), None, "program change");
         assert_eq!(parse(&[0xf8]), None, "clock");
         assert_eq!(parse(&[0x90, 60]), None, "cut short");
         assert_eq!(parse(&[0x90, 200, 100]), None, "pitch out of range");
         assert_eq!(parse(&[]), None);
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
     #[test]
-    fn the_wanted_port_wins_when_it_is_there() {
-        let names: Vec<String> = ["Midi Through", "Keys A", "Keys B"]
-            .map(String::from)
-            .to_vec();
-        // Nothing asked for: the first one that is not the system's Through port.
-        assert_eq!(pick_port(&names, None, None), Some(1));
-        assert_eq!(pick_port(&names, Some("Keys B"), None), Some(2));
-        // The wanted port is gone: any keyboard does.
-        assert_eq!(pick_port(&names, Some("Keys C"), None), Some(1));
-        // A port another input uses is left alone, even when it is the wanted one.
-        assert_eq!(pick_port(&names, Some("Keys B"), Some("Keys B")), Some(1));
-        assert_eq!(pick_port(&names, None, Some("Keys A")), Some(2));
-        assert_eq!(pick_port(&[], Some("Keys A"), None), None);
+    fn the_channel_of_a_message_is_kept() {
+        assert_eq!(
+            parse_channel(&[0x90, 60, 100]),
+            Some((
+                1,
+                LiveNote::On {
+                    pitch: 60,
+                    vel: 100
+                }
+            ))
+        );
+        assert_eq!(
+            parse_channel(&[0x89, 36, 0]),
+            Some((10, LiveNote::Off { pitch: 36 }))
+        );
+        assert_eq!(
+            parse_channel(&[0xbf, 64, 127]),
+            Some((16, LiveNote::Sustain { val: 127 }))
+        );
+        assert_eq!(
+            parse_channel(&[0xe2, 0, 64]),
+            Some((3, LiveNote::Bend { val: 8192 }))
+        );
+        assert_eq!(
+            parse_channel(&[0xd4, 90]),
+            Some((5, LiveNote::Pressure { val: 90 }))
+        );
+        assert_eq!(parse_channel(&[0xf8]), None);
+        assert_eq!(parse_channel(&[]), None);
+    }
+
+    #[test]
+    fn every_port_is_opened_once_and_the_through_port_never() {
+        let there = names(&["Midi Through", "KOMPLETE KONTROL A49", "OP-1", ""]);
+        // Nothing open yet: both keyboards, not the Through port or a nameless one.
+        assert_eq!(plan(&there, &[], &[]), (vec![1, 2], vec![]));
+        // Both open: nothing to do, and nothing is opened twice.
+        let open = names(&["KOMPLETE KONTROL A49", "OP-1"]);
+        assert_eq!(plan(&there, &open, &[]), (vec![], vec![]));
+        // One open: only the other is opened.
+        assert_eq!(plan(&there, &names(&["OP-1"]), &[]), (vec![1], vec![]));
+    }
+
+    #[test]
+    fn a_port_that_comes_is_opened_and_one_that_goes_is_closed() {
+        let open = names(&["Keys A", "Keys B"]);
+        assert_eq!(plan(&names(&["Keys A"]), &open, &[]), (vec![], vec![1]));
+        assert_eq!(plan(&[], &open, &[]), (vec![], vec![0, 1]));
+        let more = names(&["Keys A", "Keys B", "Keys C"]);
+        assert_eq!(plan(&more, &open, &[]), (vec![2], vec![]));
+    }
+
+    #[test]
+    fn a_port_another_input_uses_is_left_alone() {
+        let there = names(&["Keys A", "Sync Box"]);
+        let avoided = names(&["Sync Box"]);
+        assert_eq!(plan(&there, &[], &avoided), (vec![0], vec![]));
+        // It was open when the other input took it: closed.
+        let open = names(&["Keys A", "Sync Box"]);
+        assert_eq!(plan(&there, &open, &avoided), (vec![], vec![1]));
+        // Given back: opened again.
+        assert_eq!(plan(&there, &names(&["Keys A"]), &[]), (vec![1], vec![]));
+    }
+
+    #[test]
+    fn two_devices_of_one_name_are_both_opened() {
+        let there = names(&["Pad", "Pad"]);
+        assert_eq!(plan(&there, &[], &[]), (vec![0, 1], vec![]));
+        assert_eq!(plan(&there, &names(&["Pad", "Pad"]), &[]), (vec![], vec![]));
+        // One of the two went: nothing says which, so the one left is opened again.
+        assert_eq!(
+            plan(&names(&["Pad"]), &names(&["Pad", "Pad"]), &[]),
+            (vec![0], vec![0, 1])
+        );
+        // A second one came.
+        assert_eq!(plan(&there, &names(&["Pad"]), &[]), (vec![0, 1], vec![0]));
     }
 }

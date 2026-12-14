@@ -114,6 +114,26 @@ pub(crate) fn click(p: &mut Project, v: &mut TracksView, i: usize, how: Click, s
     if i >= p.tracks.len() {
         return;
     }
+    click_tracks(p, v, i, how, |p, t| {
+        !crate::track_commands::takes_no_room(p, show_hidden, t)
+    });
+    let regions = regions_of(p, &selected(p, v));
+    v.select_many(&regions);
+}
+
+/// A click on track `i` where tracks are shown (a track header, a channel strip of the Mixer):
+/// changes the selected tracks and leaves the regions as they are. `shown` says whether a
+/// track is shown there, so that a range takes it in.
+pub(crate) fn click_tracks(
+    p: &mut Project,
+    v: &mut TracksView,
+    i: usize,
+    how: Click,
+    shown: impl Fn(&Project, usize) -> bool,
+) {
+    if i >= p.tracks.len() {
+        return;
+    }
     let mut set = selected(p, v);
     let primary = match how {
         Click::Plain => {
@@ -152,9 +172,7 @@ pub(crate) fn click(p: &mut Project, v: &mut TracksView, i: usize, how: Click, s
                 .filter(|&a| a < p.tracks.len())
                 .unwrap_or(p.selected_track.min(p.tracks.len() - 1));
             let (a, b) = (from.min(i), from.max(i));
-            set = (a..=b)
-                .filter(|&t| t == i || !crate::track_commands::takes_no_room(p, show_hidden, t))
-                .collect();
+            set = (a..=b).filter(|&t| t == i || shown(p, t)).collect();
             if v.track_sel.anchor.is_none() {
                 v.track_sel.anchor = Some(from);
             }
@@ -162,8 +180,6 @@ pub(crate) fn click(p: &mut Project, v: &mut TracksView, i: usize, how: Click, s
         }
     };
     select(p, v, primary, &set);
-    let regions = regions_of(p, &selected(p, v));
-    v.select_many(&regions);
 }
 
 /// A right-click on track `i`'s header: a track already selected keeps the others and takes

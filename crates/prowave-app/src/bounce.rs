@@ -319,6 +319,45 @@ impl Report {
     }
 }
 
+impl Report {
+    /// The debug log's line for a bounce that ended well: what was written and how long it
+    /// took.
+    pub fn end_line(&self, command: &str) -> String {
+        let bytes: u64 = self
+            .files
+            .iter()
+            .map(|f| std::fs::metadata(&f.path).map_or(0, |m| m.len()))
+            .sum();
+        let seconds = self.files.first().map_or(0.0, |f| f.seconds);
+        let first = self
+            .files
+            .first()
+            .map_or_else(String::new, |f| f.path.display().to_string());
+        let silent = self.files.iter().filter(|f| f.silent()).count();
+        format!(
+            "{command} ended: {} file(s), {seconds:.2} s each, {bytes} bytes in all, {silent} silent, {} not rendered, took {:.2} s; first file {first}",
+            self.files.len(),
+            self.not_rendered.len(),
+            self.took_seconds
+        )
+    }
+}
+
+/// The debug log's line for a bounce that ended: [`Report::end_line`], or why it failed.
+pub fn log_end(command: &str, result: &Result<Report, String>) {
+    use crate::debug_log::{self, Area};
+    match result {
+        Ok(r) => {
+            debug_log::info(Area::Bounce, r.end_line(command));
+            for missing in &r.not_rendered {
+                debug_log::warn(Area::Bounce, format!("{command}: not rendered: {missing}"));
+            }
+        }
+        Err(e) if e == "cancelled" => debug_log::info(Area::Bounce, format!("{command} cancelled")),
+        Err(e) => debug_log::error(Area::Bounce, format!("{command} failed: {e}")),
+    }
+}
+
 /// How far a bounce is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
@@ -529,6 +568,43 @@ impl Job {
         // a mistake is answered at once; they are worked out again when the bounce begins.
         job.plan(p)?;
         Ok(job)
+    }
+
+    /// The debug log's line for this bounce as it starts: what it was asked for and what it
+    /// will do, as planned against `p`.
+    pub fn start_line(&self, p: &Project, command: &str) -> String {
+        let s = &self.settings;
+        let bars = |beats: f64| format!("{:.2}", p.beats_to_bar(beats) + 1.0);
+        let range = if s.range.is_some() {
+            "a given range"
+        } else if p.cycle && p.cycle_end > p.cycle_start {
+            "the cycle range"
+        } else {
+            "the whole song"
+        };
+        let tracks = match s.only {
+            Some(i) => format!(
+                "track {} \"{}\" only",
+                i + 1,
+                p.tracks.get(i).map_or("", |t| t.name.as_str())
+            ),
+            None => format!(
+                "{} tracks{}{}",
+                p.tracks.len(),
+                if s.mix { ", the mix" } else { "" },
+                if s.stems { ", a file a track" } else { "" }
+            ),
+        };
+        format!(
+            "{command} started: bars {} to {} ({:.2} s, {range}), {tracks}, {} file(s), {} at {} Hz, to {}",
+            bars(self.report.from),
+            bars(self.report.to),
+            self.report.range_seconds,
+            self.pass_count,
+            self.report.format,
+            self.rate,
+            s.path.display()
+        )
     }
 
     /// Stops the bounce: the files being written are removed and [`Job::poll`] gives an error.
@@ -1069,6 +1145,9 @@ impl Rig {
                 let own = (self.host.latency_seconds(i) * sr).round() as usize;
                 (inst, fx, own)
             })
+            .collect();
+        self.sync.plugin_keyed = (0..self.q.tracks.len())
+            .map(|i| self.host.keyed(i, sr))
             .collect();
         self.sync.sync(&mut self.q);
         let fed = self.feed();

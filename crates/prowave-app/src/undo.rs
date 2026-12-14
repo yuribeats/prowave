@@ -5,6 +5,7 @@
 //! signature, locators); the playhead and the selection are not, as in Logic.
 use crate::file_commands::content;
 use crate::flex_edit::{self, FlexState};
+use crate::midi_overlap::Settled;
 use crate::model::Project;
 use prowave_project::ProjectDoc;
 
@@ -17,6 +18,11 @@ pub struct History {
     /// The project as last recorded, and what it saves as.
     base: Project,
     base_doc: ProjectDoc,
+    /// A recording was part of the edit being made: its regions are merged with the ones
+    /// under them when it becomes a step, not put on top of them (`midi_overlap.rs`).
+    recorded: bool,
+    /// What keeping MIDI regions off each other did since it was last asked for.
+    settled: Settled,
 }
 
 /// An Undo command picked in a menu or by key; run by `App` after the panels.
@@ -35,6 +41,8 @@ impl History {
             redo: Vec::new(),
             base: p.clone(),
             base_doc: content(p),
+            recorded: false,
+            settled: Settled::default(),
         }
     }
 
@@ -51,8 +59,31 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// A recording is running: the edit that ends with it merges what was recorded with the
+    /// MIDI regions under it.
+    pub fn recording_seen(&mut self) {
+        self.recorded = true;
+    }
+
+    /// No MIDI region lies on another when an edit becomes a step, however the edit was made:
+    /// the regions the edit placed win over the ones that were there, and a recording is
+    /// merged with them (`midi_overlap.rs`). The one place every edit passes.
+    pub fn settle(&mut self, p: &mut Project) {
+        let merge = std::mem::take(&mut self.recorded);
+        let done = p.settle_midi_since(&self.base, merge);
+        self.settled.extend(done);
+    }
+
+    /// What [`History::settle`] did since this was last called, for the selection to follow
+    /// and the control interface to report.
+    pub fn take_settled(&mut self) -> Settled {
+        std::mem::take(&mut self.settled)
+    }
+
     /// Keeps the last recorded state for Undo if `p` has changed since. Returns whether it had.
     pub fn record(&mut self, p: &Project) -> bool {
+        #[cfg(test)]
+        crate::midi_overlap::assert_settled(p);
         let doc = content(p);
         if doc == self.base_doc {
             return false;
@@ -100,6 +131,9 @@ impl History {
     /// [`History::record`] with the Follow Tempo markers made for the tempo first, so a step
     /// never holds a new tempo with markers made for the old one.
     pub fn record_followed(&mut self, p: &mut Project, flex: &mut FlexState) -> bool {
+        self.settle(p);
+        // Audio Follows Tempo: a tempo change and the audio stretched to it are one step.
+        flex.auto.look(p);
         flex_edit::follow_now(p, flex);
         flex_edit::groove_now(p, flex);
         self.record(p)
@@ -108,23 +142,30 @@ impl History {
     /// [`History::undo`] the same way; the state it goes back to has its markers made for its
     /// tempo too (made again if not, without a step of its own).
     pub fn undo_followed(&mut self, p: &mut Project, flex: &mut FlexState) -> bool {
+        self.settle(p);
         flex_edit::follow_now(p, flex);
         flex_edit::groove_now(p, flex);
+        flex.auto.look(p);
         let done = self.undo(p);
         if done && (flex_edit::follow_now(p, flex) | flex_edit::groove_now(p, flex)) {
             self.rebase(p);
         }
+        // The tempo an Undo goes back to is not a tempo change for the audio to follow.
+        flex.auto.note(p);
         done
     }
 
     /// [`History::redo`] the same way.
     pub fn redo_followed(&mut self, p: &mut Project, flex: &mut FlexState) -> bool {
+        self.settle(p);
         flex_edit::follow_now(p, flex);
         flex_edit::groove_now(p, flex);
+        flex.auto.look(p);
         let done = self.redo(p);
         if done && (flex_edit::follow_now(p, flex) | flex_edit::groove_now(p, flex)) {
             self.rebase(p);
         }
+        flex.auto.note(p);
         done
     }
 
@@ -162,6 +203,8 @@ impl History {
         state.playing = p.playing;
         state.recording = p.recording;
         state.song_rev = p.song_rev.wrapping_add(1);
+        // Where the project was last bounced to is no edit: Undo leaves it.
+        state.last_bounce = p.last_bounce.clone();
         state.selected_track = state
             .selected_track
             .min(state.tracks.len().saturating_sub(1));

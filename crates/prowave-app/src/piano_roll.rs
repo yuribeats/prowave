@@ -591,8 +591,27 @@ pub(crate) fn bar_label(n: u32) -> String {
 /// Live notes the Piano Roll wants to play; `main` forwards them to the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Audition {
-    On { pitch: u8, vel: u8, track: u16 },
-    Off { pitch: u8 },
+    On {
+        pitch: u8,
+        vel: u8,
+        track: u16,
+    },
+    /// The key goes up on every track.
+    Off {
+        pitch: u8,
+    },
+    /// The key goes up on one track (a key played on a MIDI device: see `midi_routing.rs`).
+    OffTrack {
+        pitch: u8,
+        track: u16,
+    },
+    /// Live MIDI controller (pitch bend, mod wheel, sustain, channel pressure, CC) on one track.
+    Control {
+        track: u16,
+        status: u8,
+        data1: u8,
+        data2: u8,
+    },
 }
 
 /// How the scale chosen under Scale Quantize shows on the grid.

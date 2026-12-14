@@ -74,6 +74,7 @@ pub fn menu_title(
     let w = tw + 24.0;
     let r = Rect::from_min_size(pos2(left, cy - 10.0), vec2(w, 20.0));
     let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     if resp.hovered() {
         g.rect_filled(r, 3.0, Color32::from_black_alpha(14));
     }
@@ -154,8 +155,10 @@ pub fn slider_h(
         return None;
     }
     let resp = ui.interact(rect.expand2(vec2(2.0, 5.0)), id, Sense::click_and_drag());
-    resp.interact_pointer_pos()
-        .map(|p| ((p.x - rect.left() - cap.x / 2.0) / (rect.width() - cap.x)).clamp(0.0, 1.0))
+    let out = resp
+        .interact_pointer_pos()
+        .map(|p| ((p.x - rect.left() - cap.x / 2.0) / (rect.width() - cap.x)).clamp(0.0, 1.0));
+    crate::hw::accessible_slider(&resp, out.unwrap_or(value), 0.0..=1.0, 0.01, "").or(out)
 }
 
 /// Rename in place (Logic: double-click a name): a double-click on `resp` within `rect`

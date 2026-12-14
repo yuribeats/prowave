@@ -98,14 +98,18 @@ pub fn items(ui: &mut egui::Ui, p: &mut Project) {
         }
     });
     ui.menu_button(tr("Send MIDI Clock"), |ui| {
-        let on = crate::midi_out::clock_ports();
+        let on = crate::midi_out::clock_targets(p.midi_clock_in.as_deref());
         let ports = crate::midi_out::ports();
         if ports.is_empty() {
             ui.add_enabled(false, egui::Button::new(tr("No MIDI ports found")));
         }
         for name in ports {
             let mut checked = on.contains(&name);
-            if ui.checkbox(&mut checked, &name).changed() {
+            let can_send = p.midi_clock_in.as_ref() != Some(&name);
+            if ui
+                .add_enabled(can_send, egui::Checkbox::new(&mut checked, &name))
+                .changed()
+            {
                 crate::midi_out::set_clock_port(&name, checked);
             }
         }
