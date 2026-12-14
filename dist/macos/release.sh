@@ -39,7 +39,9 @@ CLIENT="$APP/Contents/Helpers/prowavectl"
 lipo -create -output "$CLIENT" "$TARGET_DIR/aarch64-apple-darwin/release/prowavectl" "$TARGET_DIR/x86_64-apple-darwin/release/prowavectl"
 codesign --force --sign - "$CLIENT"
 codesign --verify --strict "$CLIENT"
-lipo "$CLIENT" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  lipo "$CLIENT" -verify_arch "$arch"
+done
 cp dist/macos/prowave.icns "$APP/Contents/Resources/prowave.icns"
 # The licence and the notices of the works inside the program (fonts, CMUdict, CHIMERA, WORLD,
 # the Rust crates).
